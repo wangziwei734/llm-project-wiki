@@ -53,6 +53,6 @@
 - 你也可以主动发送：“沉淀对话”、“更新知识库”、“总结改动”、“sync wiki”。
 
 ## 💡 灵感与致谢
-- [Karpathy's LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
-- [nashsu/llm_wiki](https://github.com/nashsu/llm_wiki)
-- [KKKKhazix/khazix-skills](https://github.com/KKKKhazix/khazix-skills)
+- **架构灵感**: [Karpathy's LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
+- **脚本与图谱灵感**: [nashsu/llm_wiki](https://github.com/nashsu/llm_wiki)
+- **文档洁癖与工作流管理**: [KKKKhazix/khazix-skills](https://github.com/KKKKhazix/khazix-skills) (特别是 Neat-Freak 的体检理念)
