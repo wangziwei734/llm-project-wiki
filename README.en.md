@@ -53,6 +53,7 @@ The `llm-project-wiki` solves this by maintaining a hidden `.ai_wiki` folder in 
 - Or, explicitly tell the AI: "Update knowledge base", "Sync wiki", "Summarize changes".
 
 ## 💡 Inspirations & Acknowledgements
-- [Karpathy's LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
-- [nashsu/llm_wiki](https://github.com/nashsu/llm_wiki)
-- [KKKKhazix/khazix-skills](https://github.com/KKKKhazix/khazix-skills)
+- **Built with**: This project was completely refactored and developed through pair-programming with [Google DeepMind Antigravity](https://github.com/) (Agentic IDE) and the **Gemini 3.1 Pro** model.
+- **Architecture Inspiration**: [Karpathy's LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
+- **Script & Graph Inspiration**: [nashsu/llm_wiki](https://github.com/nashsu/llm_wiki)
+- **Documentation & Workflow**: [KKKKhazix/khazix-skills](https://github.com/KKKKhazix/khazix-skills) (specifically the Neat-Freak philosophy)
