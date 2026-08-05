@@ -6,13 +6,15 @@ Auto-distill project knowledge into `.ai_wiki/` so different AI instances and se
 
 ![Demo](demo.gif)
 
-## ✨ v2 Highlights
+## 💡 Why this project?
 
-- **Session initialization**: Agent auto-reads `hot.md` + `purpose.md` at session start, outputs a one-line status summary
-- **Auto-archiving**: `log.md` entries archived when exceeding 50, keeping the 15 most recent
-- **Enhanced lint**: detects duplicate headers, stale stubs (>30 days), `hot.md` ↔ `overview.md` data drift
-- **One-command init**: `wiki_helper.py init` bootstraps the full `.ai_wiki/` structure for new projects
-- **Fully generic**: no domain-specific paths hardcoded — works for any project type
+When building large projects with AI (Cursor, Claude Code, Gemini, etc.), the biggest pain point is **Context Amnesia**. Every time you start a New Chat, the AI forgets your architecture decisions, past mistakes, and conventions. You have to feed it the context over and over again, or risk the AI breaking your codebase.
+
+This project provides an ultra-lightweight, pure Markdown-driven memory system:
+- **Forced Memory Loading**: The Agent auto-reads `hot.md` and `purpose.md` at the start of a new session. No more amnesia.
+- **Silent Distillation**: After making key decisions, the AI silently writes learnings into `.ai_wiki` without interrupting your flow.
+- **Long-term Maintenance**: Auto-archives logs > 50 entries and detects stale docs to prevent token bloat.
+- **Cross-platform**: Switch IDEs, PCs, or models—your project memory moves seamlessly with the text files.
 
 ## Triggers
 
