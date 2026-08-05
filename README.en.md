@@ -69,23 +69,22 @@ python scripts/wiki_helper.py init          # Initialize .ai_wiki/ for a new pro
 
 ## Install
 
-Drop this folder into your AI assistant's skills directory:
+**The Agentic Way (Recommended)**:
+No need to download files manually. If you are using an Agentic IDE (like Cursor, Claude Code, Antigravity), simply copy and paste this prompt to your AI:
 
-```bash
-# Antigravity / Gemini
-~/.gemini/skills/llm-project-wiki/
+> "Please install this project memory Skill from https://github.com/wangziwei734/llm-project-wiki . Once installed, run its `init` command in my current project to bootstrap the wiki structure."
 
-# Claude Code
-~/.claude/skills/llm-project-wiki/
+Your AI will automatically clone the repository to its skills directory and set everything up for you.
 
-# Or any Agentic IDE that supports SKILL.md
-```
+<details>
+<summary>Or Install Manually</summary>
 
-Then initialize in your project root:
+Clone this repository into your AI assistant's skills directory:
+- Antigravity: `~/.gemini/skills/llm-project-wiki/`
+- Claude Code: `~/.claude/skills/llm-project-wiki/`
 
-```bash
-python path/to/wiki_helper.py init
-```
+Then initialize in your project root: `python /path/to/llm-project-wiki/scripts/wiki_helper.py init`
+</details>
 
 ## Compatibility
 

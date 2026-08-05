@@ -69,23 +69,22 @@ python scripts/wiki_helper.py init          # 为新项目初始化 .ai_wiki/ �
 
 ## 安装
 
-将本文件夹放入 AI 助手的 skills 目录：
+**最简单的安装方式（推荐）**：
+不需要手动下载代码。如果你正在使用 Agentic IDE（如 Cursor、Claude Code、Antigravity 等），直接把这句话发给你的 AI：
 
-```bash
-# Antigravity / Gemini
-~/.gemini/skills/llm-project-wiki/
+> "请帮我安装这个跨平台项目记忆 Skill，它的地址是 https://github.com/wangziwei734/llm-project-wiki ，安装完成后请在当前项目运行它的 `init` 命令进行初始化。"
 
-# Claude Code
-~/.claude/skills/llm-project-wiki/
+AI 会自动把代码拉取到它的 skills 目录，并为你搭好 `.ai_wiki/` 的所有目录和模板文件。
 
-# 或任何支持 SKILL.md 的 Agentic IDE
-```
+<details>
+<summary>或者手动安装</summary>
 
-然后在项目根目录运行初始化：
+将本仓库 clone 到 AI 助手的 skills 目录：
+- Antigravity: `~/.gemini/skills/llm-project-wiki/`
+- Claude Code: `~/.claude/skills/llm-project-wiki/`
 
-```bash
-python path/to/wiki_helper.py init
-```
+然后在你的项目根目录运行：`python /path/to/llm-project-wiki/scripts/wiki_helper.py init`
+</details>
 
 ## 兼容性
 
