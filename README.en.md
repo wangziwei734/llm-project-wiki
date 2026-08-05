@@ -1,58 +1,95 @@
-# LLM Project Wiki 
+# LLM Project Wiki
 
-[中文版](README.md) | English
+[中文](README.md) | English
 
-![Obsidian Graph Demo](assets/demo.png) 
+Auto-distill project knowledge into `.ai_wiki/` so different AI instances and sessions share a single source of truth.
 
+## ✨ v2 Highlights
 
-> A **Cross-Platform Project Memory Manager** designed to seamlessly share project history, architectural evolution, and decision logic across different AI IDEs (Claude Code, Cursor, Codex, OpenCode, etc.).
+- **Session initialization**: Agent auto-reads `hot.md` + `purpose.md` at session start, outputs a one-line status summary
+- **Auto-archiving**: `log.md` entries archived when exceeding 50, keeping the 15 most recent
+- **Enhanced lint**: detects duplicate headers, stale stubs (>30 days), `hot.md` ↔ `overview.md` data drift
+- **One-command init**: `wiki_helper.py init` bootstraps the full `.ai_wiki/` structure for new projects
+- **Fully generic**: no domain-specific paths hardcoded — works for any project type
 
-## 🌟 Why Do We Need This Skill?
+## Triggers
 
-When switching between AI programming assistants or machines, the new AI is completely oblivious to the context of your project's history: **Why a specific architecture was chosen, what decisions were made, and their subsequent effects.** Regular RAG (Retrieval-Augmented Generation) search often fails to restore the precise context of historical decisions.
+AI executes automatically when:
 
-The `llm-project-wiki` solves this by maintaining a hidden `.ai_wiki` folder in your project's root. It follows strict structures and specifications, managed autonomously by AI. Not only does it act as a universal memory hub for AI agents, but it can also be **opened directly in Obsidian to view gorgeous knowledge graph relationships.**
+- Core architecture files are created or modified
+- A training route / experiment completes or changes phase
+- Inference results come in
+- Long conversation contains key decisions
+- User says "distill", "sync wiki", "summarize changes"
 
-## ✨ Core Features
+## After Distilling
 
-1. **Proactive Milestone Sensing (Automation)**
-   - The AI asks if you want to "precipitate memory" after finishing complex features or long conversations, saving you from typing long prompts manually.
-   
-2. **Forced 2-Step Chain of Thought (What-Why-Effects)**
-   - Say goodbye to flat, chronological logs. Before saving, the AI is forced to analyze:
-     - **What** was changed
-     - **Why** it was changed (decision logic)
-     - **Effects** (how it impacts the project)
-   
-3. **Flawless Obsidian Compatibility (Graph & Wikilinks)**
-   - Strictly enforces the use of `[[wikilinks]]`.
-   - All generated Markdown cards include standardized YAML Frontmatter (`tags`, `aliases`, `sources`).
-   - Your project memory will form an incredibly dense web graph in Obsidian.
+AI writes silently, then reports:
 
-4. **Hybrid AI Architecture with Automation Scripts**
-   - Relying purely on an LLM to maintain a 100+ file wiki index costs too many tokens and causes hallucinations.
-   - This skill comes with a zero-dependency Python script: `scripts/wiki_helper.py`.
-   - The LLM automatically runs `wiki_helper.py build-index` to instantly and accurately rebuild the global index tree.
-   - Runs `wiki_helper.py lint` to find "broken links" and "orphan pages" for targeted AI repairs.
-   - *(Also provides a `search` subcommand for cross-platform full-text search in IDEs lacking good search tools!)*
+```
+📝 Distilled → [[page-name]]
+```
 
-5. **Global Bookkeeping**
-   - Every update automatically refreshes the system overview (`overview.md`) and chronological log (`log.md`).
+No verbose summaries in chat.
 
-6. **`purpose.md` Driven Mechanism**
-   - Before writing any logs, the AI must read the project's `purpose.md` to ensure all knowledge archiving aligns with the project's ultimate goals.
+## Wiki Structure
 
-## 📦 Installation & Usage
+```
+.ai_wiki/
+├── purpose.md          # Project mission (read before each distillation)
+└── wiki/
+    ├── hot.md          # Current routes & live data (high frequency, agent-critical)
+    ├── overview.md     # Project summary (low frequency, human-readable)
+    ├── log.md          # Milestone log (prepend entries)
+    ├── index.md        # Auto-generated tag-based index
+    ├── archive/        # Archived old log entries
+    └── *.md            # Architecture / decisions / learnings
+```
 
-### Setup
-1. Copy this folder into your AI assistant's `plugins/skills` directory.
-2. Copy `templates/purpose.template.md` to your project's `.ai_wiki/wiki/purpose.md` and fill in your project's background.
+## CLI Tools
 
-### Triggering
-- The AI will automatically trigger this skill at key project milestones.
-- Or, explicitly tell the AI: "Update knowledge base", "Sync wiki", "Summarize changes".
+```bash
+python scripts/wiki_helper.py lint          # Health check: dead links, orphans, duplicate headers, stubs
+python scripts/wiki_helper.py build-index   # Rebuild index.md from tags
+python scripts/wiki_helper.py search QUERY  # Full-text search across wiki
+python scripts/wiki_helper.py archive       # Archive old log entries (threshold: 50, keep: 15)
+python scripts/wiki_helper.py init          # Initialize .ai_wiki/ for a new project
+```
 
-## 💡 Inspirations & Acknowledgements
-- **Architecture Inspiration**: [Karpathy's LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
-- **Script & Graph Inspiration**: [nashsu/llm_wiki](https://github.com/nashsu/llm_wiki)
-- **Documentation & Workflow**: [KKKKhazix/khazix-skills](https://github.com/KKKKhazix/khazix-skills) (specifically the Neat-Freak philosophy)
+## Key Principles
+
+- Wiki stores only **currently correct** facts; outdated info is marked with `> [!warning]`
+- Update existing pages by diffing first — annotate conflicts, never blindly overwrite
+- `hot.md` is the single source of live data; `overview.md` no longer maintains its own snapshot table
+- No wikilinks for the sake of formatting
+
+## Install
+
+Drop this folder into your AI assistant's skills directory:
+
+```bash
+# Antigravity / Gemini
+~/.gemini/skills/llm-project-wiki/
+
+# Claude Code
+~/.claude/skills/llm-project-wiki/
+
+# Or any Agentic IDE that supports SKILL.md
+```
+
+Then initialize in your project root:
+
+```bash
+python path/to/wiki_helper.py init
+```
+
+## Compatibility
+
+- ✅ Pure Markdown + `[[wikilink]]` syntax
+- ✅ YAML frontmatter (tags / aliases / sources)
+- ✅ Compatible with [Obsidian](https://obsidian.md) — open `.ai_wiki/` as a vault for Graph View
+- ✅ Git-friendly
+
+## License
+
+[MIT](LICENSE)

@@ -1,58 +1,95 @@
-# LLM Project Wiki (AI 项目记忆管家)
+# LLM Project Wiki
 
-中文版 | [English](README.en.md)
+[English](README.en.md) | 中文
 
-![Obsidian Graph Demo](assets/demo.png) 
+将项目知识自动沉淀到 `.ai_wiki/` 目录，让不同 AI 实例、不同会话之间共享同一个事实来源。
 
+## ✨ v2 新特性
 
-> 一个让不同 AI 编程软件（Claude Code, Cursor, Codex, OpenCode 等）能够无缝共享和读取的**跨平台项目历史记忆库**管理技能 (AI Skill)。
+- **会话初始化**：Agent 在新会话开始时自动读取 `hot.md` + `purpose.md`，输出一行状态摘要
+- **归档机制**：`log.md` 超过 50 条自动归档，保留最近 15 条
+- **增强 lint**：检测重复 header、超期未填充的 stub 页面、`hot.md` ↔ `overview.md` 数据漂移
+- **一键初始化**：`wiki_helper.py init` 为新项目创建完整的 `.ai_wiki/` 结构
+- **完全通用化**：不再硬编码任何领域特定路径，适用于任何类型的项目
 
-## 🌟 为什么需要这个 Skill？
+## 触发方式
 
-在使用各种 AI 编程助手时，我们经常会遇到一个痛点：
-当你换了一台电脑，或者换了一个 AI IDE（比如从 Cursor 换到 Claude Code），新的 AI 对你项目过去的**架构演进、决策逻辑 (Why) 以及实施效果 (Effects)** 一无所知。普通的 RAG 检索也无法完美还原历史决定的前后文。
+AI 在以下时机自动执行，无需手动触发：
 
-`llm-project-wiki` 的初心就是解决这个问题。它会在你的项目根目录维护一个隐藏的 `.ai_wiki` 文件夹，遵循严格的结构和规范，由 AI 自主管理，不仅可以作为跨编辑器的通用项目记忆中枢，**还可以直接用 Obsidian 打开，查看华丽的关系图谱。**
+- 新建或修改核心架构文件
+- 训练路线 / 实验阶段切换或完成
+- 推理结果出炉
+- 长对话含关键决策
+- 用户说 "沉淀"、"记一下"、"sync wiki"、"distill"
 
-## ✨ 核心特性
+## 沉淀后会发生什么
 
-1. **里程碑主动感知 (Proactive Automation)**
-   - 技能赋予了 AI “本能”：当完成一个复杂功能或经历长对话后，AI 会主动询问是否需要“沉淀记忆”，无需每次手动输入长串的 Prompt。
-   
-2. **强制两步思维链 (What-Why-Effects)**
-   - 告别流水账式的记录。在沉淀前，AI 被强制要求先分析：
-     - 做了什么改动 (What)
-     - 为什么要这么改 (Why - 决策目的)
-     - 效果如何 (Effects - 对项目的影响)
-   
-3. **极佳的 Obsidian 兼容性 (Graph & Wikilinks)**
-   - 全面要求使用 `[[双向链接]]` 连接各个核心概念。
-   - 所有生成的 Markdown 卡片都自带标准化的 YAML Frontmatter (`tags`, `aliases`, `sources`)。
-   - 你的项目记忆会在 Obsidian 中呈现出一张结构极其致密的网状图谱。
+AI 静默完成写入，完成后只告知：
 
-4. **混合智能 (Hybrid AI) 自动化脚本外挂**
-   - 纯靠 Prompt 让大模型维护几百个文件的目录不仅费 Token 且极易出错。
-   - 技能自带零依赖的 Python 脚本 `scripts/wiki_helper.py`。
-   - LLM 在沉淀后会自动运行 `wiki_helper.py build-index` 瞬间重构整站精准索引树。
-   - 自动运行 `wiki_helper.py lint` 扫出“死链”和“孤儿页面”，再由 LLM 进行定点修复。
-   - *(并且提供了 `search` 子命令，以便在某些阉割了搜索工具的 AI IDE 中依旧能跨平台全文检索 Wiki!)*
+```
+📝 Distilled → [[page-name]]
+```
 
-5. **全局自动维护 (Bookkeeping)**
-   - 每次沉淀都会自动更新系统大纲 `overview.md` 和编年史日志 `log.md`。
+不会在聊天里长篇大论地汇报。
 
-6. **`purpose.md` 导向机制**
-   - 不同于无脑归档，沉淀前 AI 必须读取项目宗旨 `purpose.md`，确保所做的所有知识归档都是为了项目的终极演进目标服务。
+## Wiki 结构
 
-## 📦 安装与使用
+```
+.ai_wiki/
+├── purpose.md          # 项目宗旨 (存在则每次沉淀前读取)
+└── wiki/
+    ├── hot.md          # 当前路线与实时数据 (高频更新, Agent 必读)
+    ├── overview.md     # 项目综述 (低频, 人类可读)
+    ├── log.md          # 里程碑日志 (顶部追加)
+    ├── index.md        # 按标签自动生成的索引
+    ├── archive/        # 归档的旧日志条目
+    └── *.md            # 架构 / 决策 / 经验沉淀
+```
 
-### 安装
-将此文件夹复制到你的 AI 助手的 plugins/skills 目录下。
+## CLI 工具
 
-### 触发方式
-- AI 会在关键节点主动触发。
-- 你也可以主动发送：“沉淀对话”、“更新知识库”、“总结改动”、“sync wiki”。
+```bash
+python scripts/wiki_helper.py lint          # 健康检查: 死链、孤儿页、重复 header、stub
+python scripts/wiki_helper.py build-index   # 从 tags 重建 index.md
+python scripts/wiki_helper.py search QUERY  # 全文搜索
+python scripts/wiki_helper.py archive       # 归档旧日志 (50 条阈值, 保留 15 条)
+python scripts/wiki_helper.py init          # 为新项目初始化 .ai_wiki/ 目录
+```
 
-## 💡 灵感与致谢
-- **架构灵感**: [Karpathy's LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
-- **脚本与图谱灵感**: [nashsu/llm_wiki](https://github.com/nashsu/llm_wiki)
-- **文档洁癖与工作流管理**: [KKKKhazix/khazix-skills](https://github.com/KKKKhazix/khazix-skills) (特别是 Neat-Freak 的体检理念)
+## 关键原则
+
+- Wiki 里只存 **当前正确** 的事实，过去错的用 `> [!warning]` 标注废弃
+- 更新旧页面时先 diff，矛盾处标注，不能直接覆盖
+- `hot.md` 是唯一的实时数据源，`overview.md` 不再维护快照表
+- 拒绝为格式而格式的 wikilink
+
+## 安装
+
+将本文件夹放入 AI 助手的 skills 目录：
+
+```bash
+# Antigravity / Gemini
+~/.gemini/skills/llm-project-wiki/
+
+# Claude Code
+~/.claude/skills/llm-project-wiki/
+
+# 或任何支持 SKILL.md 的 Agentic IDE
+```
+
+然后在项目根目录运行初始化：
+
+```bash
+python path/to/wiki_helper.py init
+```
+
+## 兼容性
+
+- ✅ 纯 Markdown + `[[wikilink]]` 语法
+- ✅ YAML frontmatter (tags / aliases / sources)
+- ✅ 兼容 [Obsidian](https://obsidian.md) — 直接打开 `.ai_wiki/` 作为 Vault 即可使用 Graph View
+- ✅ 兼容 Git 版本控制
+
+## License
+
+[MIT](LICENSE)
