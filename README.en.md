@@ -4,6 +4,8 @@
 
 Auto-distill project knowledge into `.ai_wiki/` so different AI instances and sessions share a single source of truth.
 
+![Demo](demo.gif)
+
 ## ✨ v2 Highlights
 
 - **Session initialization**: Agent auto-reads `hot.md` + `purpose.md` at session start, outputs a one-line status summary
