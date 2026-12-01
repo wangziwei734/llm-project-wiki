@@ -1,97 +1,87 @@
-# LLM Project Wiki
+# LLM Project Wiki (v2.0)
 
 [English](README.en.md) | 中文
 
-将项目知识自动沉淀到 `.ai_wiki/` 目录，让不同 AI 实例、不同会话之间共享同一个事实来源。
+**双引擎、纯 Markdown 驱动的跨平台项目记忆与知识编译系统**——将「代码/实验动态蒸馏」与 **Andrej Karpathy LLM Wiki（`raw/` 只读层 → `wiki/` 增量编译）** 合二为一，让不同 AI 工具与新会话共享同一份可溯源的事实来源。
 
 ![Demo](demo.gif)
 
-## 💡 解决了什么痛点？
+## 💡 核心架构（v2.0 双引擎）
 
-在使用大模型写代码（如 Cursor、Claude Code、Gemini 等 Agentic IDE）时，项目一大，最怕每次开**新会话（New Chat）**，AI 就会把架构设计、踩过的坑、开发规范全忘光。你不得不反复重新解释背景，一旦少喂一点，AI 就会乱改代码破坏架构。
+1. **引擎 A · 代码与实验动态蒸馏**：通过 `purpose.md`（目标锚点）+ `hot.md`（实时 SOTA/路线/避坑唯一事实源 SSOT）+ `decisions/` + `log.md`，在关键变更后静默写入并仅反馈 `📝 Distilled → [[page]]`。
+2. **引擎 B · Karpathy `raw/` 增量编译**：将微信截图、组会录音转文字、批注版 `.docx`、论文 PDF 放入严格只读的 `raw/`，通过 `check-raw` 哈希去重增量编译为互联的 `sources/`、`entities/`、`topics/`，并支持 `query` 问答反哺。
+3. **真正的冷启动生效**：Skill 在多数 Agent IDE 中是延迟加载的。`init --inject-rules auto` 会向项目根 `AGENTS.md` / `CLAUDE.md` 幂等注入冷启动引导块，确保每次开新会话都真正先读 `purpose.md`、`hot.md` 与 `index.md`。
+4. **确定性维护工具（纯 Python 标准库，零依赖）**：支持自动向上探测 `wiki/`（默认显式目录）与 `.ai_wiki/wiki/`（兼容旧项目）。
 
-本项目提供了一个极轻量级的、纯 Markdown 驱动的项目记忆体系：
-- **强制记忆加载**：Agent 在新会话开始时自动读取 `hot.md` + `purpose.md`，不再遗忘历史决策
-- **自动沉淀**：完成关键架构变更后，自动将经验静默写入 `.ai_wiki` 目录，不打断开发心流
-- **持久无负担**：日志超过 50 条自动归档，内置 Lint 脚本防止文档碎片化
-- **跨平台流转**：完全基于纯文本，不论你换什么 IDE 或大模型，只要带着这个目录，项目记忆无缝流转
+## 目录结构
 
-## 触发方式
-
-AI 在以下时机自动执行，无需手动触发：
-
-- 新建或修改核心架构文件
-- 训练路线 / 实验阶段切换或完成
-- 推理结果出炉
-- 长对话含关键决策
-- 用户说 "沉淀"、"记一下"、"sync wiki"、"distill"
-
-## 沉淀后会发生什么
-
-AI 静默完成写入，完成后只告知：
-
-```
-📝 Distilled → [[page-name]]
+```text
+<project>/
+├── raw/                      # Layer 1: 不可变原始资料（AI 严格只读）
+├── wiki/                     # Layer 2: AI 增量编译维护的 Markdown 知识库
+│   ├── purpose.md            # 项目终极目标与红线
+│   ├── hot.md                # 唯一实时事实来源（SSOT，overview.md 不再重复建表）
+│   ├── overview.md           # 宏观综述（低频更新）
+│   ├── index.md              # 全库导航（AUTO-INDEX 保护块）+ 已摄入 Manifest
+│   ├── log.md                # 倒序追加式操作日志
+│   ├── sources/              # 原始素材一对一转写/摘录页
+│   ├── entities/             # 稳定实体档案（人物、数据集、外部系统）
+│   ├── decisions/            # 架构与实验取舍记录
+│   ├── topics/               # 跨来源专题规范与工作流
+│   └── archive/              # 按月归档的旧日志（自动排除出 lint 与索引）
+└── AGENTS.md / CLAUDE.md     # Layer 3: 冷启动引导钩子
 ```
 
-不会在聊天里长篇大论地汇报。
+## CLI 工具（`scripts/wiki_helper.py`）
 
-## Wiki 结构
-
-```
-.ai_wiki/
-├── purpose.md          # 项目宗旨 (存在则每次沉淀前读取)
-└── wiki/
-    ├── hot.md          # 当前路线与实时数据 (高频更新, Agent 必读)
-    ├── overview.md     # 项目综述 (低频, 人类可读)
-    ├── log.md          # 里程碑日志 (顶部追加)
-    ├── index.md        # 按标签自动生成的索引
-    ├── archive/        # 归档的旧日志条目
-    └── *.md            # 架构 / 决策 / 经验沉淀
-```
-
-## CLI 工具
+无需任何第三方 Python 包（Python 3.9+ 标准库即可运行），支持从项目任意子目录执行或通过 `--root` 指定目录：
 
 ```bash
-python scripts/wiki_helper.py lint          # 健康检查: 死链、孤儿页、重复 header、stub
-python scripts/wiki_helper.py build-index   # 从 tags 重建 index.md
-python scripts/wiki_helper.py search QUERY  # 全文搜索
-python scripts/wiki_helper.py archive       # 归档旧日志 (50 条阈值, 保留 15 条)
-python scripts/wiki_helper.py init          # 为新项目初始化 .ai_wiki/ 目录
+HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
+
+# 初始化（支持 general / ml / research 预设、zh / en 模板、显式/隐藏布局、冷启动规则注入）
+python3 "$HELPER" init --preset ml --lang zh --inject-rules auto
+
+# 扫描 raw/ 未摄入、哈希变动或缺失的原始文件（支持 --json / --strict）
+python3 "$HELPER" check-raw
+
+# 全库健康巡检：死链（自动忽略代码块与 #锚点）、重名页、真孤立页（排除 index/log/自链）、未索引页、重复日志头、overview 违例、过期 stub、raw 漂移
+python3 "$HELPER" lint --strict
+
+# 安全更新 index.md（仅刷新 AUTO-INDEX 标记内区域，自动提取摘要，保护手写说明与 Manifest）
+python3 "$HELPER" build-index --by auto
+
+# 多词 AND / 正则搜索，直接输出命中行号与上下文片段
+python3 "$HELPER" search "YOLO11n 消融"
+python3 "$HELPER" search "mAP.*0\.\d+" --regex
+
+# 归档旧日志（按月分档、去重并保持倒序，支持 --dry-run / --threshold / --keep）
+python3 "$HELPER" archive --threshold 50 --keep 15
 ```
-
-## 关键原则
-
-- Wiki 里只存 **当前正确** 的事实，过去错的用 `> [!warning]` 标注废弃
-- 更新旧页面时先 diff，矛盾处标注，不能直接覆盖
-- `hot.md` 是唯一的实时数据源，`overview.md` 不再维护快照表
-- 拒绝为格式而格式的 wikilink
 
 ## 安装
 
-**最简单的安装方式（推荐）**：
-不需要手动下载代码。如果你正在使用 Agentic IDE（如 Cursor、Claude Code、Antigravity 等），直接把这句话发给你的 AI：
+### 方式一：让 AI 自动安装（推荐）
 
-> "请帮我安装这个跨平台项目记忆 Skill，它的地址是 https://github.com/wangziwei734/llm-project-wiki ，安装完成后请在当前项目运行它的 `init` 命令进行初始化。"
+将下面这段话发给你的 Agent（Antigravity / Claude Code / Codex / Cursor）：
 
-AI 会自动把代码拉取到它的 skills 目录，并为你搭好 `.ai_wiki/` 的所有目录和模板文件。
+> 请帮我安装跨平台项目记忆 Skill `https://github.com/wangziwei734/llm-project-wiki` 到全局 skills 目录，并在当前项目运行 `init --preset general --lang zh --inject-rules auto` 完成初始化。
 
-<details>
-<summary>或者手动安装</summary>
+### 方式二：手动安装
 
-将本仓库 clone 到 AI 助手的 skills 目录：
-- Antigravity: `~/.gemini/skills/llm-project-wiki/`
-- Claude Code: `~/.claude/skills/llm-project-wiki/`
+推荐统一安装到 `~/.agents/skills/llm-project-wiki/` 并软链到各工具的 skills 目录：
 
-然后在你的项目根目录运行：`python /path/to/llm-project-wiki/scripts/wiki_helper.py init`
-</details>
+- 统一中心目录：`~/.agents/skills/llm-project-wiki/`
+- Antigravity：`~/.gemini/config/skills/llm-project-wiki/`
+- Claude Code：`~/.claude/skills/llm-project-wiki/`
+- Codex：`~/.codex/skills/llm-project-wiki/`
 
-## 兼容性
+## 兼容性与测试
 
-- ✅ 纯 Markdown + `[[wikilink]]` 语法
-- ✅ YAML frontmatter (tags / aliases / sources)
-- ✅ 兼容 [Obsidian](https://obsidian.md) — 直接打开 `.ai_wiki/` 作为 Vault 即可使用 Graph View
-- ✅ 兼容 Git 版本控制
+- ✅ 纯 Markdown + `[[wikilink]]`（支持 `|别名` 与 `#标题锚点`）+ 标准单行/多行 YAML frontmatter
+- ✅ 原生兼容 [Obsidian](https://obsidian.md) Graph View 与 Git 版本控制
+- ✅ 向后兼容 v1 `.ai_wiki/wiki/` 布局
+- 运行单元测试：`python3 -m unittest discover -s tests -v`
 
 ## License
 

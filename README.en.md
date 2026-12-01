@@ -1,97 +1,88 @@
-# LLM Project Wiki
+# LLM Project Wiki (v2.0)
 
 [中文](README.md) | English
 
-Auto-distill project knowledge into `.ai_wiki/` so different AI instances and sessions share a single source of truth.
+A **dual-engine, pure-Markdown project memory & knowledge compilation system** combining **dynamic code/experiment distillation** with **Andrej Karpathy's LLM Wiki (`raw/` read-only layer → incrementally compiled `wiki/`)**, so every AI tool and new chat session shares one verifiable source of truth.
 
 ![Demo](demo.gif)
 
-## 💡 Why this project?
+## 💡 Dual-Engine Architecture (v2.0)
 
-When building large projects with AI (Cursor, Claude Code, Gemini, etc.), the biggest pain point is **Context Amnesia**. Every time you start a New Chat, the AI forgets your architecture decisions, past mistakes, and conventions. You have to feed it the context over and over again, or risk the AI breaking your codebase.
+1. **Engine A · Dynamic Code & Experiment Distillation**: `purpose.md` (mission anchor) + `hot.md` (exclusive SSOT for live metrics, active routes, and pitfalls) + `decisions/` + `log.md`, with silent write-through (`📝 Distilled → [[page]]`).
+2. **Engine B · Karpathy `raw/` Incremental Compilation**: Drop screenshots, meeting transcripts, annotated `.docx`, or PDFs into strictly read-only `raw/`. Use `check-raw` SHA256/MD5 delta tracking to compile them into linked `sources/`, `entities/`, and `topics/`, plus grounded `query` write-back.
+3. **Genuine Cold-Start Loading**: Because Agent IDEs lazy-load skills, `init --inject-rules auto` idempotently injects a compact cold-start pointer into project `AGENTS.md` / `CLAUDE.md` so every fresh session truly loads `purpose.md`, `hot.md`, and `index.md`.
+4. **Zero-Dependency Deterministic CLI**: Pure Python 3.9+ stdlib; auto-detects both `wiki/` (recommended) and `.ai_wiki/wiki/` (v1 legacy) by walking upward from cwd.
 
-This project provides an ultra-lightweight, pure Markdown-driven memory system:
-- **Forced Memory Loading**: The Agent auto-reads `hot.md` and `purpose.md` at the start of a new session. No more amnesia.
-- **Silent Distillation**: After making key decisions, the AI silently writes learnings into `.ai_wiki` without interrupting your flow.
-- **Long-term Maintenance**: Auto-archives logs > 50 entries and detects stale docs to prevent token bloat.
-- **Cross-platform**: Switch IDEs, PCs, or models—your project memory moves seamlessly with the text files.
+## Directory Structure
 
-## Triggers
-
-AI executes automatically when:
-
-- Core architecture files are created or modified
-- A training route / experiment completes or changes phase
-- Inference results come in
-- Long conversation contains key decisions
-- User says "distill", "sync wiki", "summarize changes"
-
-## After Distilling
-
-AI writes silently, then reports:
-
-```
-📝 Distilled → [[page-name]]
+```text
+<project>/
+├── raw/                      # Layer 1: Immutable raw inputs (STRICTLY READ-ONLY)
+├── wiki/                     # Layer 2: AI-compiled Markdown knowledge base
+│   ├── purpose.md            # Project mission & red lines
+│   ├── hot.md                # Exclusive SSOT for live state (NO snapshot table in overview.md)
+│   ├── overview.md           # Low-frequency human-readable summary
+│   ├── index.md              # Navigation (protected AUTO-INDEX block) + Ingested Raw Manifest
+│   ├── log.md                # Newest-first append-only operation log
+│   ├── sources/              # 1-to-1 summaries/transcripts tracing to raw/
+│   ├── entities/             # Stable entities (people, datasets, systems)
+│   ├── decisions/            # Architecture & experiment trade-off records
+│   ├── topics/               # Cross-source rules, specs, and workflows
+│   └── archive/              # Monthly archived log entries (excluded from lint/index)
+└── AGENTS.md / CLAUDE.md     # Layer 3: Cold-start hook
 ```
 
-No verbose summaries in chat.
+## CLI Tool (`scripts/wiki_helper.py`)
 
-## Wiki Structure
-
-```
-.ai_wiki/
-├── purpose.md          # Project mission (read before each distillation)
-└── wiki/
-    ├── hot.md          # Current routes & live data (high frequency, agent-critical)
-    ├── overview.md     # Project summary (low frequency, human-readable)
-    ├── log.md          # Milestone log (prepend entries)
-    ├── index.md        # Auto-generated tag-based index
-    ├── archive/        # Archived old log entries
-    └── *.md            # Architecture / decisions / learnings
-```
-
-## CLI Tools
+Runs with zero external packages from any subdirectory inside your project (or with `--root <dir>`):
 
 ```bash
-python scripts/wiki_helper.py lint          # Health check: dead links, orphans, duplicate headers, stubs
-python scripts/wiki_helper.py build-index   # Rebuild index.md from tags
-python scripts/wiki_helper.py search QUERY  # Full-text search across wiki
-python scripts/wiki_helper.py archive       # Archive old log entries (threshold: 50, keep: 15)
-python scripts/wiki_helper.py init          # Initialize .ai_wiki/ for a new project
+HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
+
+# Initialize (presets: general / ml / research; lang: zh / en; layout: visible / hidden)
+python3 "$HELPER" init --preset ml --lang en --inject-rules auto
+
+# Check raw/ for un-ingested, hash-modified, or missing source files (--json / --strict)
+python3 "$HELPER" check-raw
+
+# Full health check: broken links (ignoring code blocks & #anchors), duplicate page names,
+# true semantic orphans (excluding index/log/self), unindexed pages, log headers, SSOT violations, stubs
+python3 "$HELPER" lint --strict
+
+# Safely refresh AUTO-INDEX block in index.md with auto-extracted summaries (preserves Manifest)
+python3 "$HELPER" build-index --by auto
+
+# Multi-term AND or regex search with line numbers and snippets
+python3 "$HELPER" search "ablation baseline"
+python3 "$HELPER" search "mAP.*0\.\d+" --regex
+
+# Archive old log.md entries by month (deduplicated, newest-first; supports --dry-run)
+python3 "$HELPER" archive --threshold 50 --keep 15
 ```
-
-## Key Principles
-
-- Wiki stores only **currently correct** facts; outdated info is marked with `> [!warning]`
-- Update existing pages by diffing first — annotate conflicts, never blindly overwrite
-- `hot.md` is the single source of live data; `overview.md` no longer maintains its own snapshot table
-- No wikilinks for the sake of formatting
 
 ## Install
 
-**The Agentic Way (Recommended)**:
-No need to download files manually. If you are using an Agentic IDE (like Cursor, Claude Code, Antigravity), simply copy and paste this prompt to your AI:
+### Option 1: Agentic Install (Recommended)
 
-> "Please install this project memory Skill from https://github.com/wangziwei734/llm-project-wiki . Once installed, run its `init` command in my current project to bootstrap the wiki structure."
+Send this prompt to your AI coding assistant (Antigravity / Claude Code / Codex / Cursor):
 
-Your AI will automatically clone the repository to its skills directory and set everything up for you.
+> Please install the `llm-project-wiki` skill from `https://github.com/wangziwei734/llm-project-wiki` into my global skills directory, then run `init --preset general --lang en --inject-rules auto` in this project.
 
-<details>
-<summary>Or Install Manually</summary>
+### Option 2: Manual Install
 
-Clone this repository into your AI assistant's skills directory:
-- Antigravity: `~/.gemini/skills/llm-project-wiki/`
+Clone into a shared global skills directory and symlink across agents:
+
+- Shared root: `~/.agents/skills/llm-project-wiki/`
+- Antigravity: `~/.gemini/config/skills/llm-project-wiki/`
 - Claude Code: `~/.claude/skills/llm-project-wiki/`
+- Codex: `~/.codex/skills/llm-project-wiki/`
 
-Then initialize in your project root: `python /path/to/llm-project-wiki/scripts/wiki_helper.py init`
-</details>
+## Compatibility & Testing
 
-## Compatibility
-
-- ✅ Pure Markdown + `[[wikilink]]` syntax
-- ✅ YAML frontmatter (tags / aliases / sources)
-- ✅ Compatible with [Obsidian](https://obsidian.md) — open `.ai_wiki/` as a vault for Graph View
-- ✅ Git-friendly
+- ✅ Pure Markdown + `[[wikilink]]` (with `|alias` and `#heading` anchors) + single-line & multi-line YAML frontmatter
+- ✅ Native [Obsidian](https://obsidian.md) Graph View & Git support
+- ✅ Backward-compatible with v1 `.ai_wiki/wiki/` layout
+- Run unit tests: `python3 -m unittest discover -s tests -v`
 
 ## License
 
