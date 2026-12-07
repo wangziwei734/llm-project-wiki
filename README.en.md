@@ -1,4 +1,4 @@
-# LLM Project Wiki (v2.0)
+# LLM Project Wiki (v2.1)
 
 [中文](README.md) | English
 
@@ -6,7 +6,7 @@ A **dual-engine, pure-Markdown project memory & knowledge compilation system** c
 
 ![Demo](demo.gif)
 
-## 💡 Dual-Engine Architecture (v2.0)
+## 💡 Dual-Engine Architecture (v2.1)
 
 1. **Engine A · Dynamic Code & Experiment Distillation**: `purpose.md` (mission anchor) + `hot.md` (exclusive SSOT for live metrics, active routes, and pitfalls) + `decisions/` + `log.md`, with silent write-through (`📝 Distilled → [[page]]`).
 2. **Engine B · Karpathy `raw/` Incremental Compilation**: Drop screenshots, meeting transcripts, annotated `.docx`, or PDFs into strictly read-only `raw/`. Use `check-raw` SHA256/MD5 delta tracking to compile them into linked `sources/`, `entities/`, and `topics/`, plus grounded `query` write-back.
@@ -32,9 +32,9 @@ A **dual-engine, pure-Markdown project memory & knowledge compilation system** c
 └── AGENTS.md / CLAUDE.md     # Layer 3: Cold-start hook
 ```
 
-## CLI Tool (`scripts/wiki_helper.py`)
+## CLI Tool (`scripts/wiki_helper.py` or `llm-wiki`)
 
-Runs with zero external packages from any subdirectory inside your project (or with `--root <dir>`):
+Runs with zero external packages (Python 3.9+ stdlib) directly from any project subdirectory, or install globally as `llm-wiki` via `uv tool install .` / `pipx install .`:
 
 ```bash
 HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
@@ -42,19 +42,28 @@ HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
 # Initialize (presets: general / ml / research; lang: zh / en; layout: visible / hidden)
 python3 "$HELPER" init --preset ml --lang en --inject-rules auto
 
-# Check raw/ for un-ingested, hash-modified, or missing source files (--json / --strict)
+# One-shot cold-start context pack (purpose + hot + compact index + raw sync summary)
+python3 "$HELPER" brief
+
+# Check raw/ for un-ingested, hash-modified, or missing source files (supports raw/.wikiignore, --json, --strict)
 python3 "$HELPER" check-raw
 
-# Full health check: broken links (ignoring code blocks & #anchors), duplicate page names,
-# true semantic orphans (excluding index/log/self), unindexed pages, log headers, SSOT violations, stubs
+# Atomically compute SHA256/MD5 for ingested raw files into wiki/.manifest.json + index.md Manifest table
+python3 "$HELPER" mark-ingested raw/chat1.png raw/notes.docx --source 2026-12-07_meeting
+
+# Atomically prepend a timestamped entry to log.md (no duplicate H1 headers)
+python3 "$HELPER" log distill "Refresh ablation table" --files "[[hot]], [[decisions/ablation]]"
+
+# Full health check: broken links, duplicate names, true orphans, unindexed pages, log headers,
+# overview SSOT violations, hot.md bloat, knowledge debt, raw integrity (--strict / --fail-on-new-raw / --json)
 python3 "$HELPER" lint --strict
 
 # Safely refresh AUTO-INDEX block in index.md with auto-extracted summaries (preserves Manifest)
 python3 "$HELPER" build-index --by auto
 
-# Multi-term AND or regex search with line numbers and snippets
-python3 "$HELPER" search "ablation baseline"
-python3 "$HELPER" search "mAP.*0\.\d+" --regex
+# Multi-term AND or regex search with page-kind ranking (--type / --exclude-log / --json)
+python3 "$HELPER" search "ablation baseline" --exclude-log
+python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
 
 # Archive old log.md entries by month (deduplicated, newest-first; supports --dry-run)
 python3 "$HELPER" archive --threshold 50 --keep 15

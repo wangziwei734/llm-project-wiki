@@ -1,4 +1,4 @@
-# LLM Project Wiki (v2.0)
+# LLM Project Wiki (v2.1)
 
 [English](README.en.md) | 中文
 
@@ -6,7 +6,7 @@
 
 ![Demo](demo.gif)
 
-## 💡 核心架构（v2.0 双引擎）
+## 💡 核心架构（v2.1 双引擎）
 
 1. **引擎 A · 代码与实验动态蒸馏**：通过 `purpose.md`（目标锚点）+ `hot.md`（实时 SOTA/路线/避坑唯一事实源 SSOT）+ `decisions/` + `log.md`，在关键变更后静默写入并仅反馈 `📝 Distilled → [[page]]`。
 2. **引擎 B · Karpathy `raw/` 增量编译**：将微信截图、组会录音转文字、批注版 `.docx`、论文 PDF 放入严格只读的 `raw/`，通过 `check-raw` 哈希去重增量编译为互联的 `sources/`、`entities/`、`topics/`，并支持 `query` 问答反哺。
@@ -32,9 +32,9 @@
 └── AGENTS.md / CLAUDE.md     # Layer 3: 冷启动引导钩子
 ```
 
-## CLI 工具（`scripts/wiki_helper.py`）
+## CLI 工具（`scripts/wiki_helper.py` 或 `llm-wiki`）
 
-无需任何第三方 Python 包（Python 3.9+ 标准库即可运行），支持从项目任意子目录执行或通过 `--root` 指定目录：
+无需任何第三方 Python 包（Python 3.9+ 标准库即可运行），支持直接运行脚本或通过 `uv tool install .` / `pipx install .` 安装为全局命令 `llm-wiki`：
 
 ```bash
 HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
@@ -42,18 +42,27 @@ HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
 # 初始化（支持 general / ml / research 预设、zh / en 模板、显式/隐藏布局、冷启动规则注入）
 python3 "$HELPER" init --preset ml --lang zh --inject-rules auto
 
-# 扫描 raw/ 未摄入、哈希变动或缺失的原始文件（支持 --json / --strict）
+# 一键冷启动摘要包（单次输出 purpose + hot + 精简 index + raw 同步概况，支持 --max-chars / --json）
+python3 "$HELPER" brief
+
+# 扫描 raw/ 未摄入、哈希变动或缺失的原始文件（支持 raw/.wikiignore、--json、--strict）
 python3 "$HELPER" check-raw
 
-# 全库健康巡检：死链（自动忽略代码块与 #锚点）、重名页、真孤立页（排除 index/log/自链）、未索引页、重复日志头、overview 违例、过期 stub、raw 漂移
+# 原子登记已摄入 raw 文件（自动计算 SHA256/MD5 写入 wiki/.manifest.json 并同步更新 index.md Manifest 表）
+python3 "$HELPER" mark-ingested raw/chat1.png raw/notes.docx --source 2026-12-07_meeting
+
+# 原子向 log.md 顶部追加操作日志（自动时间戳、去重、杜绝重复 H1 头）
+python3 "$HELPER" log distill "更新消融结果" --files "[[hot]], [[decisions/ablation]]" --summary "记录最新指标"
+
+# 全库健康巡检：死链、重名页、真孤立页、未索引页、重复日志头、overview 违例、hot.md 膨胀告警、知识债统计、raw 完整性（支持 --strict / --fail-on-new-raw / --json）
 python3 "$HELPER" lint --strict
 
 # 安全更新 index.md（仅刷新 AUTO-INDEX 标记内区域，自动提取摘要，保护手写说明与 Manifest）
 python3 "$HELPER" build-index --by auto
 
-# 多词 AND / 正则搜索，直接输出命中行号与上下文片段
-python3 "$HELPER" search "YOLO11n 消融"
-python3 "$HELPER" search "mAP.*0\.\d+" --regex
+# 多词 AND / 正则搜索（按页面密度加权排序，支持 --type / --exclude-log / --json）
+python3 "$HELPER" search "YOLO11n 消融" --exclude-log
+python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
 
 # 归档旧日志（按月分档、去重并保持倒序，支持 --dry-run / --threshold / --keep）
 python3 "$HELPER" archive --threshold 50 --keep 15

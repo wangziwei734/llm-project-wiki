@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/wiki_helper.py (v2.0)."""
+"""Unit tests for scripts/wiki_helper.py (v2.1)."""
 
 from __future__ import annotations
 
@@ -306,6 +306,224 @@ class TestCheckRawSearchArchive(unittest.TestCase):
             days = [e.splitlines()[0].split("Event ")[1] for e in arch_entries]
             # Must stay strictly newest-first: 19, 18, 17, 16, 15 (no inversion, no duplicates!)
             self.assertEqual(days, ["19", "18", "17", "16", "15"])
+
+
+class TestV21CommandsAndFixes(unittest.TestCase):
+    def test_log_prepend_dedup_and_no_duplicate_h1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_cli("--root", str(root), "init", "--preset", "general", "--lang", "en")
+
+            c1, out1, err1 = run_cli(
+                "--root", str(root), "log", "distill", "First event",
+                "--time", "2026-12-01 10:00",
+                "--files", "[[hot]], [[overview]]",
+                "--summary", "Initial summary",
+            )
+            self.assertEqual(c1, 0, err1)
+            self.assertIn("First event", out1)
+
+            c2, _, err2 = run_cli(
+                "--root", str(root), "log", "ingest", "Second event",
+                "--time", "2026-12-02 09:30",
+                "--source", "raw/chat.png",
+            )
+            self.assertEqual(c2, 0, err2)
+
+            # Retry same timestamp+title should deduplicate instead of duplicating
+            c3, _, err3 = run_cli(
+                "--root", str(root), "log", "ingest", "Second event",
+                "--time", "2026-12-02 09:30",
+                "--summary", "Updated summary",
+            )
+            self.assertEqual(c3, 0, err3)
+
+            log_text = (root / "wiki" / "log.md").read_text(encoding="utf-8")
+            _, entries = wh._parse_log_sections(log_text)
+            self.assertEqual(len(entries), 2)
+            self.assertTrue(entries[0].startswith("## [2026-12-02 09:30] ingest | Second event"))
+            self.assertIn("Updated summary", entries[0])
+            self.assertTrue(entries[1].startswith("## [2026-12-01 10:00] distill | First event"))
+
+            # Must not create duplicate H1 headers
+            c_lint, out_lint, _ = run_cli("--root", str(root), "lint")
+            self.assertEqual(c_lint, 0, out_lint)
+
+    def test_mark_ingested_manifest_json_and_index_upsert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_cli("--root", str(root), "init", "--preset", "research", "--lang", "zh")
+            raw = root / "raw"
+            f1 = raw / "chat1.png"
+            f2 = raw / "notes.txt"
+            f1.write_bytes(b"fake-png-bytes")
+            f2.write_text("meeting notes", encoding="utf-8")
+
+            c1, out1, err1 = run_cli(
+                "--root", str(root), "mark-ingested", "raw/chat1.png", "notes.txt",
+                "--source", "2026-12-07_meeting",
+                "--note", "batch 1",
+                "--date", "2026-12-07",
+            )
+            self.assertEqual(c1, 0, err1)
+            self.assertIn("Recorded 2 raw file(s)", out1)
+
+            manifest_path = root / "wiki" / ".manifest.json"
+            self.assertTrue(manifest_path.is_file())
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertIn("raw/chat1.png", manifest)
+            self.assertIn("raw/notes.txt", manifest)
+
+            # Upsert again should not duplicate rows in index.md
+            c2, _, err2 = run_cli(
+                "--root", str(root), "mark-ingested", "raw/chat1.png",
+                "--source", "2026-12-07_meeting",
+                "--note", "updated note",
+                "--date", "2026-12-07",
+            )
+            self.assertEqual(c2, 0, err2)
+            idx_text = (root / "wiki" / "index.md").read_text(encoding="utf-8")
+            self.assertEqual(idx_text.count("`raw/chat1.png`"), 1)
+            self.assertIn("updated note", idx_text)
+
+            # check-raw should report 2/2 synced
+            c_chk, out_chk, _ = run_cli("--root", str(root), "check-raw", "--json", "--strict")
+            self.assertEqual(c_chk, 0, out_chk)
+            st = json.loads(out_chk)
+            self.assertEqual(st["synced"], 2)
+            self.assertEqual(st["new"], [])
+
+            # Tampering f1 is caught via .manifest.json SHA256
+            f1.write_bytes(b"tampered-bytes")
+            c_chk2, out_chk2, _ = run_cli("--root", str(root), "check-raw", "--json", "--strict")
+            self.assertEqual(c_chk2, 1)
+            st2 = json.loads(out_chk2)
+            self.assertEqual([m["path"] for m in st2["modified"]], ["raw/chat1.png"])
+
+    def test_lint_raw_new_severity_hot_bloat_debt_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_cli("--root", str(root), "init", "--preset", "research", "--lang", "en")
+            # Drop a new raw file (pending ingest, NOT corruption)
+            (root / "raw" / "incoming.txt").write_text("pending raw note", encoding="utf-8")
+            # Add a warning callout & TODO into hot.md
+            hot_path = root / "wiki" / "hot.md"
+            hot_path.write_text(
+                hot_path.read_text(encoding="utf-8")
+                + "\n> [!warning] Deprecated: old metric\n\nTODO: fill GFLOPs\n",
+                encoding="utf-8",
+            )
+
+            # lint --strict passes when only pending raw/new files exist
+            c_strict, out_strict, _ = run_cli("--root", str(root), "lint", "--strict")
+            self.assertEqual(c_strict, 0, out_strict)
+            self.assertIn("Pending Raw Ingest: 1 new file(s)", out_strict)
+            self.assertIn("Knowledge Debt", out_strict)
+
+            # --fail-on-new-raw upgrades pending raw/new to warning -> strict fails
+            c_fail, _, _ = run_cli("--root", str(root), "lint", "--strict", "--fail-on-new-raw")
+            self.assertEqual(c_fail, 1)
+
+            # hot.md bloat warning when exceeding --max-hot-lines
+            c_bloat, out_bloat, _ = run_cli("--root", str(root), "lint", "--strict", "--max-hot-lines", "5", "--json")
+            self.assertEqual(c_bloat, 1)
+            payload = json.loads(out_bloat)
+            self.assertTrue(payload["hot_bloat"])
+            self.assertEqual(payload["debt"]["warning_callouts"][0]["count"], 1)
+            self.assertEqual(payload["debt"]["todos"][0]["count"], 1)
+
+    def test_raw_wikiignore_and_macosx_and_multipath_manifest_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_cli("--root", str(root), "init", "--preset", "research", "--lang", "en")
+            raw = root / "raw"
+            (raw / "__MACOSX").mkdir()
+            (raw / "__MACOSX" / "._junk.png").write_bytes(b"mac")
+            (raw / ".ipynb_checkpoints").mkdir()
+            (raw / ".ipynb_checkpoints" / "nb.ipynb").write_text("{}", encoding="utf-8")
+            (raw / "scratch").mkdir()
+            (raw / "scratch" / "tmp.log").write_text("ignore me", encoding="utf-8")
+            (raw / "draft.bak").write_text("bak", encoding="utf-8")
+            (raw / ".wikiignore").write_text("# comment\nscratch/\n*.bak\n", encoding="utf-8")
+
+            a = raw / "a.txt"
+            b = raw / "b.txt"
+            a.write_text("alpha", encoding="utf-8")
+            b.write_text("beta", encoding="utf-8")
+            ha = hashlib.sha256(b"alpha").hexdigest()[:12]
+            hb = hashlib.sha256(b"beta").hexdigest()[:12]
+
+            # Two paths on one line with distinct sha256 values must not bleed hash from a to b
+            idx = root / "wiki" / "index.md"
+            idx.write_text(
+                idx.read_text(encoding="utf-8")
+                + f"| `raw/a.txt` sha256:{ha} & `raw/b.txt` sha256:{hb} | multi | 2026-12-07 | [[s]] |\n",
+                encoding="utf-8",
+            )
+            c, out, _ = run_cli("--root", str(root), "check-raw", "--json", "--strict")
+            self.assertEqual(c, 0, out)
+            st = json.loads(out)
+            self.assertEqual(st["total_raw"], 2)
+            self.assertEqual(st["synced"], 2)
+
+            # Mutating b.txt must be caught against hb (not ha)
+            b.write_text("beta-changed", encoding="utf-8")
+            c2, out2, _ = run_cli("--root", str(root), "check-raw", "--json")
+            self.assertEqual(c2, 0)
+            st2 = json.loads(out2)
+            self.assertEqual([m["path"] for m in st2["modified"]], ["raw/b.txt"])
+
+    def test_search_ranking_type_filter_exclude_log_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_cli("--root", str(root), "init", "--preset", "ml", "--lang", "en")
+            # Verbose log mentions keyword 20 times, while hot.md mentions it once
+            (root / "wiki" / "log.md").write_text(
+                "# Log\n\n" + "\n".join(f"## [2026-12-01 10:{i:02d}] distill | KOA_KEY entry {i}" for i in range(20)),
+                encoding="utf-8",
+            )
+            (root / "wiki" / "hot.md").write_text("# Hot\n\nPrimary KOA_KEY metric: 0.8162\n", encoding="utf-8")
+            (root / "wiki" / "topics" / "guide.md").write_text("# Guide\n\nKOA_KEY rule details.\n", encoding="utf-8")
+
+            c, out, _ = run_cli("--root", str(root), "search", "KOA_KEY", "--json")
+            self.assertEqual(c, 0)
+            res = json.loads(out)["results"]
+            self.assertEqual(res[0]["page"], "hot")
+            self.assertEqual(res[1]["page"], "topics/guide")
+            self.assertEqual(res[-1]["page"], "log")
+
+            c_ex, out_ex, _ = run_cli("--root", str(root), "search", "KOA_KEY", "--exclude-log", "--json")
+            self.assertEqual(c_ex, 0)
+            pages_ex = [r["page"] for r in json.loads(out_ex)["results"]]
+            self.assertNotIn("log", pages_ex)
+
+            c_tp, out_tp, _ = run_cli("--root", str(root), "search", "KOA_KEY", "--type", "topic", "--json")
+            self.assertEqual(c_tp, 0)
+            self.assertEqual([r["page"] for r in json.loads(out_tp)["results"]], ["topics/guide"])
+
+    def test_brief_cold_start_pack_truncation_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_cli("--root", str(root), "init", "--preset", "research", "--lang", "zh")
+            (root / "raw" / "pending.jpg").write_bytes(b"img")
+
+            c1, out1, err1 = run_cli("--root", str(root), "brief")
+            self.assertEqual(c1, 0, err1)
+            self.assertIn("Cold-Start Brief", out1)
+            self.assertIn("purpose.md", out1)
+            self.assertIn("hot.md", out1)
+            self.assertIn("new=1", out1)
+            self.assertNotIn("已摄入原始文件清单", out1)
+
+            c2, out2, _ = run_cli("--root", str(root), "brief", "--max-chars", "120")
+            self.assertEqual(c2, 0)
+            self.assertIn("truncated", out2)
+
+            c3, out3, _ = run_cli("--root", str(root), "brief", "--json")
+            self.assertEqual(c3, 0)
+            data = json.loads(out3)
+            self.assertEqual(data["meta"]["raw_new"], 1)
+            self.assertEqual(data["raw_new_paths"], ["raw/pending.jpg"])
 
 
 if __name__ == "__main__":

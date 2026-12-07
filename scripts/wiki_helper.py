@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LLM Project Wiki CLI Helper (v2.0).
+"""LLM Project Wiki CLI Helper (v2.1).
 
 Zero-dependency standard-library utility supporting both:
 - Explicit Karpathy-style layout: <project>/wiki/ + <project>/raw/
@@ -9,6 +9,7 @@ Zero-dependency standard-library utility supporting both:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -16,7 +17,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -27,8 +28,10 @@ ASSET_EXTENSIONS = {
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv",
     ".mp3", ".mp4", ".wav", ".m4a", ".mov", ".zip", ".tar", ".gz",
 }
-IGNORED_RAW_NAMES = {".DS_Store", "Thumbs.db", "Desktop.ini", "desktop.ini"}
+IGNORED_RAW_NAMES = {".DS_Store", "Thumbs.db", "Desktop.ini", "desktop.ini", ".wikiignore"}
+IGNORED_RAW_DIRS = {"__MACOSX", ".ipynb_checkpoints", ".git", ".svn", "__pycache__"}
 IGNORED_WIKI_DIRS = {"archive", ".obsidian", ".trash", ".git", "__pycache__"}
+DEFAULT_MAX_HOT_LINES = 150
 
 AUTO_INDEX_START = "<!-- AUTO-INDEX:START -->"
 AUTO_INDEX_END = "<!-- AUTO-INDEX:END -->"
@@ -437,19 +440,25 @@ def collect_ingested_manifest(paths: WikiPaths, files: Dict[str, dict]) -> Dict[
     if index_data:
         for line in index_data["content"].splitlines():
             # Match backtick paths like `raw/foo/bar.jpg` (skip directory names like `raw/` or globs)
+            raw_matches: List[Tuple[str, int, int]] = []
             for match in re.finditer(r"`([^`\n]+)`", line):
                 cand = _normalize_raw_relpath(match.group(1))
                 if not cand or cand.endswith("/") or "*" in cand:
                     continue
                 if cand.startswith("raw/") or cand.startswith(".ai_wiki/raw/"):
-                    rec = ingested.setdefault(cand, {"source": "index.md", "sha256": None, "md5": None})
-                    # Detect optional hashes on the same line (SHA256 12-64 hex or MD5 32 hex)
-                    sha_m = re.search(r"sha256[:\s`]+([0-9a-fA-F]{12,64})", line, re.IGNORECASE)
-                    if sha_m:
-                        rec["sha256"] = sha_m.group(1).lower()
-                    md5_m = re.search(r"md5[:\s`]+([0-9a-fA-F]{32})", line, re.IGNORECASE)
-                    if md5_m:
-                        rec["md5"] = md5_m.group(1).lower()
+                    raw_matches.append((cand, match.start(), match.end()))
+
+            for idx_m, (cand, _, end_pos) in enumerate(raw_matches):
+                rec = ingested.setdefault(cand, {"source": "index.md", "sha256": None, "md5": None})
+                # Scope hash search to text following this path up to the next path on the same line
+                next_start = raw_matches[idx_m + 1][1] if idx_m + 1 < len(raw_matches) else len(line)
+                seg = line[end_pos:next_start] if len(raw_matches) > 1 else line
+                sha_m = re.search(r"sha256[:\s`]+([0-9a-fA-F]{12,64})", seg, re.IGNORECASE)
+                if sha_m:
+                    rec["sha256"] = sha_m.group(1).lower()
+                md5_m = re.search(r"md5[:\s`]+([0-9a-fA-F]{32})", seg, re.IGNORECASE)
+                if md5_m:
+                    rec["md5"] = md5_m.group(1).lower()
 
     # 3. Optional machine-readable .manifest.json under wiki/
     manifest_json = paths.wiki_dir / ".manifest.json"
@@ -471,17 +480,57 @@ def collect_ingested_manifest(paths: WikiPaths, files: Dict[str, dict]) -> Dict[
     return ingested
 
 
+def _load_wikiignore_patterns(raw_dir: Path) -> List[str]:
+    ignore_file = raw_dir / ".wikiignore"
+    if not ignore_file.is_file():
+        return []
+    patterns: List[str] = []
+    for raw_line in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        patterns.append(line.replace("\\", "/"))
+    return patterns
+
+
+def _is_raw_ignored(rel_from_raw: str, name: str, patterns: Sequence[str]) -> bool:
+    for pat in patterns:
+        norm = pat.rstrip("/")
+        if fnmatch.fnmatch(name, norm) or fnmatch.fnmatch(rel_from_raw, norm):
+            return True
+        # Directory prefix pattern like "tmp/" or "scratch"
+        if pat.endswith("/") and (rel_from_raw == norm or rel_from_raw.startswith(norm + "/")):
+            return True
+        if "/" not in norm and any(fnmatch.fnmatch(part, norm) for part in rel_from_raw.split("/")):
+            return True
+    return False
+
+
 def scan_raw_files(paths: WikiPaths) -> List[Tuple[str, Path]]:
     """Return list of (project-relative posix path, absolute Path) under raw_dir."""
     if not paths.raw_dir.is_dir():
         return []
+    ignore_patterns = _load_wikiignore_patterns(paths.raw_dir)
     result: List[Tuple[str, Path]] = []
     for root, dirs, filenames in os.walk(paths.raw_dir):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        root_path = Path(root)
+        kept_dirs: List[str] = []
+        for d in sorted(dirs):
+            if d.startswith(".") or d in IGNORED_RAW_DIRS:
+                continue
+            rel_dir = (root_path / d).relative_to(paths.raw_dir).as_posix()
+            if ignore_patterns and _is_raw_ignored(rel_dir, d, ignore_patterns):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
         for name in sorted(filenames):
             if name in IGNORED_RAW_NAMES or name.startswith(".") or name.startswith("~$"):
                 continue
-            full = Path(root) / name
+            full = root_path / name
+            rel_from_raw = full.relative_to(paths.raw_dir).as_posix()
+            if ignore_patterns and _is_raw_ignored(rel_from_raw, name, ignore_patterns):
+                continue
             try:
                 rel = full.relative_to(paths.project_root).as_posix()
             except ValueError:
@@ -682,8 +731,75 @@ def cmd_lint(args: argparse.Namespace) -> int:
         if re.search(r"^\|\s*(Fact|事实)\s*\|", ov_body, re.MULTILINE | re.IGNORECASE):
             overview_has_snapshot = True
 
-    # 8. Raw sync summary
+    # 8. hot.md bloat check (guard cold-start token budget)
+    max_hot_lines = getattr(args, "max_hot_lines", DEFAULT_MAX_HOT_LINES)
+    hot_lines = len(files["hot"]["content"].splitlines()) if "hot" in files else 0
+    hot_bloat = max_hot_lines > 0 and hot_lines > max_hot_lines
+
+    # 9. Knowledge debt summary (Deprecated callouts & TODO placeholders, info-only)
+    deprecated_hits: List[Tuple[str, int]] = []
+    todo_hits: List[Tuple[str, int]] = []
+    for rel_key, data in sorted(files.items()):
+        if data["basename"] in ("log", "index"):
+            continue
+        cleaned = strip_code_blocks(data["body"])
+        dep_cnt = len(re.findall(r"^\s*>\s*\[!warning\]", cleaned, re.MULTILINE | re.IGNORECASE))
+        if dep_cnt:
+            deprecated_hits.append((rel_key, dep_cnt))
+        todo_cnt = len(re.findall(r"(\[待补充[^\]]*\]|\bTODO\b|\bFIXME\b)", cleaned))
+        if todo_cnt:
+            todo_hits.append((rel_key, todo_cnt))
+
+    # 10. Raw sync summary
     raw_status = inspect_raw_status(paths, files)
+    fail_on_new_raw = getattr(args, "fail_on_new_raw", False)
+    n_new = len(raw_status["new"])
+    n_mod = len(raw_status["modified"])
+    n_mis = len(raw_status["missing"])
+
+    errors = (
+        len(dead_links)
+        + len(dup_basenames)
+        + (1 if duplicate_log_headers else 0)
+        + (1 if overview_has_snapshot else 0)
+    )
+    warnings = (
+        len(orphans)
+        + len(unindexed)
+        + len(stale_stubs)
+        + (1 if hot_bloat else 0)
+        + n_mod
+        + n_mis
+        + (n_new if fail_on_new_raw else 0)
+    )
+
+    if getattr(args, "json", False):
+        payload = {
+            "wiki_dir": str(paths.wiki_dir),
+            "layout": paths.layout,
+            "total_pages": len(files),
+            "errors": errors,
+            "warnings": warnings,
+            "broken_links": [{"source": f"{s}.md", "target": t} for s, t in dead_links],
+            "duplicate_pages": {b: [f"{r}.md" for r in rels] for b, rels in sorted(dup_basenames.items())},
+            "duplicate_log_headers": duplicate_log_headers,
+            "overview_has_snapshot": overview_has_snapshot,
+            "orphans": [f"{o}.md" for o in orphans],
+            "unindexed": [f"{u}.md" for u in unindexed],
+            "stale_stubs": [{"page": f"{r}.md", "age_days": a, "source": s} for r, a, s in stale_stubs],
+            "hot_lines": hot_lines,
+            "max_hot_lines": max_hot_lines,
+            "hot_bloat": hot_bloat,
+            "raw_status": raw_status,
+            "debt": {
+                "warning_callouts": [{"page": f"{r}.md", "count": c} for r, c in deprecated_hits],
+                "todos": [{"page": f"{r}.md", "count": c} for r, c in todo_hits],
+            },
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if errors > 0 or (args.strict and warnings > 0):
+            return 1
+        return 0
 
     # ── Print Report ──────────────────────────────────────────────────────────
     print("=== Wiki Health Report ===")
@@ -727,29 +843,28 @@ def cmd_lint(args: argparse.Namespace) -> int:
         for rel_key, age, src_lbl in stale_stubs:
             print(f"  - {rel_key}.md ({age} days old via {src_lbl})")
 
+    if hot_bloat:
+        print(f"\n🟡 hot.md Bloat: {hot_lines} lines (limit: {max_hot_lines}).")
+        print("  Fix: move durable details to topics/ or decisions/ and keep hot.md concise.")
+
     if raw_status["raw_dir_exists"]:
-        n_new = len(raw_status["new"])
-        n_mod = len(raw_status["modified"])
-        n_mis = len(raw_status["missing"])
-        if n_new or n_mod or n_mis:
-            print(f"\n🟡 Raw Sync Drift: {n_new} new, {n_mod} modified, {n_mis} missing (run 'check-raw' for details).")
-        else:
+        if n_mod or n_mis:
+            print(f"\n🟡 Raw Integrity Drift: {n_mod} modified, {n_mis} missing (run 'check-raw' for details).")
+        if n_new:
+            icon = "🟡" if fail_on_new_raw else "ℹ️ "
+            print(f"\n{icon} Pending Raw Ingest: {n_new} new file(s) (run 'check-raw' for details).")
+        if not (n_new or n_mod or n_mis):
             print(f"\n🟢 Raw Sources: {raw_status['synced']}/{raw_status['total_raw']} synced.")
 
-    errors = (
-        len(dead_links)
-        + len(dup_basenames)
-        + (1 if duplicate_log_headers else 0)
-        + (1 if overview_has_snapshot else 0)
-    )
-    warnings = (
-        len(orphans)
-        + len(unindexed)
-        + len(stale_stubs)
-        + len(raw_status["new"])
-        + len(raw_status["modified"])
-        + len(raw_status["missing"])
-    )
+    if deprecated_hits or todo_hits:
+        dep_total = sum(c for _, c in deprecated_hits)
+        todo_total = sum(c for _, c in todo_hits)
+        parts = []
+        if dep_total:
+            parts.append(f"{dep_total} warning/deprecated callout(s)")
+        if todo_total:
+            parts.append(f"{todo_total} TODO/placeholder(s)")
+        print(f"\nℹ️  Knowledge Debt: {', '.join(parts)}.")
 
     if errors == 0 and warnings == 0:
         print("\n✅ All clear!")
@@ -867,6 +982,43 @@ def cmd_build_index(args: argparse.Namespace) -> int:
 
 # ── Command: search ───────────────────────────────────────────────────────────
 
+_CATEGORY_TO_KIND = {
+    "topics": "topic",
+    "decisions": "decision",
+    "entities": "entity",
+    "sources": "source",
+    "experiments": "experiment",
+    "archive": "archive",
+}
+
+_KIND_WEIGHT = {
+    "hot": 25,
+    "purpose": 20,
+    "overview": 18,
+    "decision": 15,
+    "topic": 15,
+    "entity": 15,
+    "experiment": 12,
+    "source": 5,
+    "index": 3,
+    "log": 0,
+    "archive": 0,
+}
+
+
+def _page_kind(data: dict) -> str:
+    base = data["basename"]
+    if base in SPECIAL_PAGES:
+        return base
+    cat = data["category"].lower()
+    if cat in _CATEGORY_TO_KIND:
+        return _CATEGORY_TO_KIND[cat]
+    fm_type = data.get("type", "").lower()
+    if fm_type:
+        return fm_type
+    return "general"
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     paths = resolve_wiki_paths(args.root)
     files = scan_wiki_files(paths.wiki_dir, include_archive=args.include_archive)
@@ -885,8 +1037,20 @@ def cmd_search(args: argparse.Namespace) -> int:
             return 1
         patterns = [re.compile(re.escape(t), flags) for t in terms]
 
-    results: List[Tuple[int, str, List[Tuple[int, str]]]] = []
+    allowed_types: Optional[Set[str]] = None
+    type_arg = getattr(args, "type", None)
+    if type_arg:
+        allowed_types = {t.strip().lower() for t in type_arg.split(",") if t.strip()}
+    exclude_log = getattr(args, "exclude_log", False)
+
+    results: List[Tuple[int, str, str, List[Tuple[int, str]]]] = []
     for rel_key, data in files.items():
+        kind = _page_kind(data)
+        if exclude_log and kind in ("log", "archive"):
+            continue
+        if allowed_types and kind not in allowed_types:
+            continue
+
         haystack = f"{rel_key}\n{data['title']}\n{' '.join(data['tags'])}\n{' '.join(data['aliases'])}\n{data['content']}"
         if not all(p.search(haystack) for p in patterns):
             continue
@@ -900,17 +1064,35 @@ def cmd_search(args: argparse.Namespace) -> int:
                     snippet = snippet[:117] + "..."
                 line_hits.append((idx, snippet))
 
-        # Rank title/tag hits higher
-        score = len(line_hits)
+        # Rank high-density pages (hot/decisions/topics/entities) and title/tag hits above verbose logs
+        score = min(len(line_hits), 15) + _KIND_WEIGHT.get(kind, 8)
         meta_text = f"{rel_key} {data['title']} {' '.join(data['tags'])} {' '.join(data['aliases'])}"
         if any(p.search(meta_text) for p in patterns):
             score += 10
-        results.append((score, rel_key, line_hits))
+        results.append((score, rel_key, kind, line_hits))
 
     results.sort(key=lambda r: (-r[0], r[1]))
 
+    if getattr(args, "json", False):
+        payload = {
+            "query": args.query,
+            "count": len(results),
+            "results": [
+                {
+                    "page": rel_key,
+                    "kind": kind,
+                    "score": score,
+                    "matches": [{"line": ln, "snippet": sn} for ln, sn in hits[: args.max_snippets]],
+                    "total_matches": len(hits),
+                }
+                for score, rel_key, kind, hits in results
+            ],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
     print(f"=== Search Results for '{args.query}' ({len(results)} page(s)) ===")
-    for _, rel_key, hits in results:
+    for _, rel_key, _, hits in results:
         print(f"- [[{rel_key}]] ({len(hits)} line match(es))")
         for lineno, snippet in hits[: args.max_snippets]:
             print(f"    L{lineno}: {snippet}")
@@ -1027,6 +1209,243 @@ def cmd_archive(args: argparse.Namespace) -> int:
     return 0
 
 
+# ── Command: log ──────────────────────────────────────────────────────────────
+
+def cmd_log(args: argparse.Namespace) -> int:
+    paths = resolve_wiki_paths(args.root)
+    log_path = paths.wiki_dir / "log.md"
+    ts = args.time or datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    entry_lines = [f"## [{ts}] {args.op} | {args.title.strip()}"]
+    if args.source:
+        entry_lines.append(f"- **Source**: {args.source.strip()}")
+    if args.files:
+        flat_files: List[str] = []
+        for item in args.files:
+            for part in item.split(","):
+                p = part.strip()
+                if p:
+                    flat_files.append(p)
+        if flat_files:
+            entry_lines.append(f"- **Files**: {', '.join(flat_files)}")
+    if args.summary:
+        entry_lines.append(f"- **Summary**: {args.summary.strip()}")
+    new_entry = "\n".join(entry_lines)
+
+    if log_path.is_file():
+        header_lines, entries = _parse_log_sections(log_path.read_text(encoding="utf-8"))
+        if not header_lines:
+            header_lines = ["# Knowledge Base Log", "", "> Append-only operation log (newest-first)."]
+    else:
+        header_lines = ["# Knowledge Base Log", "", "> Append-only operation log (newest-first)."]
+        entries = []
+
+    # Avoid exact-header duplicates if retried in the same minute with the same title
+    first_line = entry_lines[0].strip()
+    entries = [e for e in entries if e.splitlines()[0].strip() != first_line]
+    entries.insert(0, new_entry)
+
+    header_text = "\n".join(header_lines).rstrip()
+    body_text = "\n\n".join(entries)
+    log_path.write_text(f"{header_text}\n\n{body_text}\n", encoding="utf-8")
+    print(f"📝 Logged → {log_path} ({first_line})")
+    return 0
+
+
+# ── Command: mark-ingested ────────────────────────────────────────────────────
+
+def _resolve_raw_target(paths: WikiPaths, raw_arg: str) -> Tuple[str, Path]:
+    candidates = [
+        (paths.project_root / raw_arg),
+        (paths.raw_dir / raw_arg),
+        Path(raw_arg).expanduser(),
+    ]
+    for cand in candidates:
+        resolved = cand.resolve()
+        if resolved.is_file():
+            try:
+                rel = resolved.relative_to(paths.project_root.resolve()).as_posix()
+            except ValueError:
+                rel = _normalize_raw_relpath(raw_arg)
+            return rel, resolved
+    raise FileNotFoundError(f"Raw file not found: {raw_arg}")
+
+
+def _update_index_manifest_table(
+    index_path: Path,
+    records: List[Tuple[str, str, str, str, str]],
+) -> bool:
+    """Idempotently upsert rows into index.md's Ingested Raw Manifest table if present."""
+    if not index_path.is_file():
+        return False
+    lines = index_path.read_text(encoding="utf-8").splitlines()
+
+    # Locate the last markdown table separator (typical manifest table at bottom of index.md)
+    sep_idx: Optional[int] = None
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*\|[\s:\-|]+\|\s*$", line) and line.count("|") >= 4:
+            sep_idx = idx
+    if sep_idx is None:
+        return False
+
+    # Find end of that table
+    table_end = sep_idx + 1
+    while table_end < len(lines) and lines[table_end].lstrip().startswith("|"):
+        table_end += 1
+
+    # Upsert each record
+    for rel, sha12, note, date_str, source_link in records:
+        note_col = f"`sha256:{sha12}`" + (f"（{note}）" if note else "")
+        row = f"| `{rel}` | {note_col} | {date_str} | {source_link} |"
+        replaced = False
+        for i in range(sep_idx + 1, table_end):
+            if f"`{rel}`" in lines[i]:
+                lines[i] = row
+                replaced = True
+                break
+        if not replaced:
+            lines.insert(table_end, row)
+            table_end += 1
+
+    index_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return True
+
+
+def cmd_mark_ingested(args: argparse.Namespace) -> int:
+    paths = resolve_wiki_paths(args.root)
+    manifest_path = paths.wiki_dir / ".manifest.json"
+
+    manifest: Dict[str, dict] = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+
+    source_clean = args.source.strip().removeprefix("[[").removesuffix("]]")
+    if source_clean.endswith(".md"):
+        source_clean = source_clean[:-3]
+    source_link = f"[[{source_clean}]]"
+    date_str = args.date or datetime.now().strftime("%Y-%m-%d")
+    note = (args.note or "").strip()
+
+    table_records: List[Tuple[str, str, str, str, str]] = []
+    for raw_arg in args.raw_paths:
+        try:
+            rel, full = _resolve_raw_target(paths, raw_arg)
+        except FileNotFoundError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        sha256, md5 = compute_file_hashes(full)
+        manifest[rel] = {
+            "sha256": sha256,
+            "sha256_short": sha256[:12],
+            "md5": md5,
+            "size": full.stat().st_size,
+            "ingested_at": date_str,
+            "source": source_clean,
+            **({"note": note} if note else {}),
+        }
+        table_records.append((rel, sha256[:12], note, date_str, source_link))
+
+    ordered_manifest = {k: manifest[k] for k in sorted(manifest.keys())}
+    manifest_path.write_text(json.dumps(ordered_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    table_updated = False
+    if not args.no_index_table:
+        table_updated = _update_index_manifest_table(paths.wiki_dir / "index.md", table_records)
+
+    print(f"✅ Recorded {len(table_records)} raw file(s) in {manifest_path.name}" + (" and index.md." if table_updated else "."))
+    for rel, sha12, _, _, src in table_records:
+        print(f"  - {rel} (sha256:{sha12}) -> {src}")
+    return 0
+
+
+# ── Command: brief ────────────────────────────────────────────────────────────
+
+def _strip_manifest_section(index_text: str) -> str:
+    """Trim verbose Raw Manifest tables from index.md for compact cold-start output."""
+    lines = index_text.splitlines()
+    out: List[str] = []
+    for line in lines:
+        if re.match(r"^##\s+.*(Ingested Raw Manifest|已摄入原始文件清单)", line, re.IGNORECASE):
+            break
+        out.append(line)
+    return "\n".join(out).rstrip()
+
+
+def cmd_brief(args: argparse.Namespace) -> int:
+    paths = resolve_wiki_paths(args.root)
+    files = scan_wiki_files(paths.wiki_dir, include_archive=False)
+    raw_status = inspect_raw_status(paths, files)
+
+    purpose_text = paths.purpose_path.read_text(encoding="utf-8", errors="replace").strip() if paths.purpose_path.is_file() else ""
+    hot_text = files["hot"]["content"].strip() if "hot" in files else ""
+    index_raw = files["index"]["content"].strip() if "index" in files else ""
+    index_compact = _strip_manifest_section(index_raw) if index_raw else ""
+
+    hot_lines = len(hot_text.splitlines()) if hot_text else 0
+    warning_count = sum(
+        len(re.findall(r"^\s*>\s*\[!warning\]", strip_code_blocks(d["body"]), re.MULTILINE | re.IGNORECASE))
+        for d in files.values()
+        if d["basename"] not in ("log", "index")
+    )
+
+    meta = {
+        "project_root": str(paths.project_root),
+        "wiki_dir": str(paths.wiki_dir),
+        "layout": paths.layout,
+        "total_pages": len(files),
+        "hot_lines": hot_lines,
+        "warning_callouts": warning_count,
+        "raw_synced": raw_status["synced"],
+        "raw_total": raw_status["total_raw"],
+        "raw_new": len(raw_status["new"]),
+        "raw_modified": len(raw_status["modified"]),
+        "raw_missing": len(raw_status["missing"]),
+    }
+
+    if args.json:
+        payload = {
+            "meta": meta,
+            "purpose": purpose_text,
+            "hot": hot_text,
+            "index": index_compact,
+            "raw_new_paths": [item["path"] for item in raw_status["new"]],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    sections: List[str] = [
+        "=== LLM Project Wiki Cold-Start Brief ===",
+        f"Root  : {paths.project_root} (layout={paths.layout}, pages={len(files)}, hot_lines={hot_lines})",
+    ]
+    if raw_status["raw_dir_exists"]:
+        sections.append(
+            f"Raw   : {raw_status['synced']}/{raw_status['total_raw']} synced "
+            f"(new={len(raw_status['new'])}, modified={len(raw_status['modified'])}, missing={len(raw_status['missing'])})"
+        )
+    if warning_count:
+        sections.append(f"Notes : {warning_count} [!warning] deprecated/conflict callout(s) across wiki")
+
+    if purpose_text:
+        sections.append("\n--- purpose.md ---\n" + purpose_text)
+    if hot_text:
+        sections.append("\n--- hot.md ---\n" + hot_text)
+    if index_compact:
+        sections.append("\n--- index.md (navigation) ---\n" + index_compact)
+
+    output = "\n".join(sections)
+    max_chars = args.max_chars
+    if max_chars > 0 and len(output) > max_chars:
+        omitted = len(output) - max_chars
+        output = output[:max_chars].rstrip() + f"\n\n... [truncated {omitted} chars; pass --max-chars 0 for full brief]"
+    print(output)
+    return 0
+
+
 # ── Command: init ─────────────────────────────────────────────────────────────
 
 def _build_rules_snippet(layout: str, lang: str) -> str:
@@ -1036,17 +1455,17 @@ def _build_rules_snippet(layout: str, lang: str) -> str:
         return (
             f"{RULES_BLOCK_START}\n"
             "## 项目知识库（LLM Project Wiki）\n\n"
-            f"- **新会话必读**：开始任务前先读 `{purpose_path}`、`{wiki_prefix}/hot.md` 与 `{wiki_prefix}/index.md`，按索引按需查阅相关页，不盲目重读 `raw/` 原件。\n"
-            f"- **双引擎沉淀**：关键架构变更、消融/实验结论或重要决策及时写入 `{wiki_prefix}/`（实时数据只维护在 `hot.md`），冲突用 `> [!warning]` 显式标注。\n"
-            f"- **原始资料层**：`raw/` 严格只读不可变；放入新素材后按 `llm-project-wiki` 技能执行增量 `ingest` 并更新 Manifest。\n"
+            f"- **新会话必读**：开始任务前先读 `{purpose_path}`、`{wiki_prefix}/hot.md` 与 `{wiki_prefix}/index.md`（或运行 `wiki_helper.py brief` 一键加载），按索引按需查阅相关页，不盲目重读 `raw/` 原件。\n"
+            f"- **单一事实源与收尾沉淀**：一类知识只维护在一个权威页（实时指标/状态仅存 `hot.md`，其他页用 `[[wikilink]]` 引用）；任务收尾前若产出新结论、架构决策或实验里程碑，及时 `distill` 并用 `wiki_helper.py log` 记入 `log.md`，冲突标 `> [!warning]`。\n"
+            f"- **原始资料层**：`raw/` 严格只读不可变；放入新素材后按 `llm-project-wiki` 技能分批执行增量 `ingest`，并用 `wiki_helper.py mark-ingested` 写入哈希 Manifest。\n"
             f"{RULES_BLOCK_END}"
         )
     return (
         f"{RULES_BLOCK_START}\n"
         "## Project Memory (LLM Project Wiki)\n\n"
-        f"- **Session Start**: Before coding or analysis, read `{purpose_path}`, `{wiki_prefix}/hot.md`, and `{wiki_prefix}/index.md`; open topic pages on demand instead of re-reading `raw/`.\n"
-        f"- **Distillation**: Record key architecture decisions, experiment results, and pitfalls into `{wiki_prefix}/` (keep live metrics exclusively in `hot.md`); mark superseded claims with `> [!warning]`.\n"
-        f"- **Immutable Raw Layer**: Treat `raw/` as strictly read-only; run incremental `ingest` via the `llm-project-wiki` skill when new files arrive.\n"
+        f"- **Session Start**: Before coding or analysis, read `{purpose_path}`, `{wiki_prefix}/hot.md`, and `{wiki_prefix}/index.md` (or run `wiki_helper.py brief`); open topic pages on demand instead of re-reading `raw/`.\n"
+        f"- **SSOT & Distillation**: Keep each fact in one canonical page (live metrics exclusively in `hot.md`; link elsewhere via `[[wikilink]]`). Before finishing a milestone or decision, `distill` updates and append via `wiki_helper.py log`; mark superseded claims with `> [!warning]`.\n"
+        f"- **Immutable Raw Layer**: Treat `raw/` as strictly read-only; run incremental `ingest` via the `llm-project-wiki` skill and record hashes with `wiki_helper.py mark-ingested`.\n"
         f"{RULES_BLOCK_END}"
     )
 
@@ -1078,6 +1497,19 @@ def _inject_rules_file(project_root: Path, target_name: str, layout: str, lang: 
     else:
         target_path.write_text(f"# Project Agent Guide\n\n{snippet}\n", encoding="utf-8")
     return target_path
+
+
+def _resolve_template_root() -> Path:
+    script_dir = Path(__file__).resolve().parent
+    candidates = [
+        (script_dir / ".." / "templates").resolve(),
+        (script_dir / "templates").resolve(),
+        (Path(sys.prefix) / "share" / "llm-project-wiki" / "templates").resolve(),
+    ]
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[0]
 
 
 def _load_template(template_root: Path, lang: str, name: str) -> Optional[Path]:
@@ -1127,8 +1559,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     if preset in ("research", "general") or args.with_raw:
         raw_dir.mkdir(parents=True, exist_ok=True)
 
-    script_dir = Path(__file__).resolve().parent
-    template_root = (script_dir / ".." / "templates").resolve()
+    template_root = _resolve_template_root()
 
     hot_tpl_name = f"hot.{preset}.md" if preset in ("ml", "research") else "hot.md"
     if _load_template(template_root, lang, hot_tpl_name) is None:
@@ -1168,7 +1599,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wiki_helper.py",
-        description="LLM Project Wiki v2.0 CLI — lint, index, search, archive, raw-sync, and init.",
+        description="LLM Project Wiki v2.1 CLI — brief, lint, log, mark-ingested, index, search, archive, raw-sync, and init.",
     )
     parser.add_argument(
         "--root",
@@ -1177,24 +1608,49 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_lint = sub.add_parser("lint", help="Check broken links, orphans, unindexed pages, log headers, stubs, and raw drift")
+    p_brief = sub.add_parser("brief", help="Output one-shot cold-start context (purpose + hot + compact index + raw summary)")
+    p_brief.add_argument("--max-chars", type=int, default=12000, help="Character budget for brief output (0 = unlimited, default: 12000)")
+    p_brief.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_lint = sub.add_parser("lint", help="Check broken links, orphans, unindexed pages, log headers, stubs, hot bloat, and raw integrity")
     p_lint.add_argument("--strict", action="store_true", help="Exit with code 1 on warnings as well as errors")
+    p_lint.add_argument("--fail-on-new-raw", action="store_true", help="Treat un-ingested raw/ files as warnings (instead of info)")
+    p_lint.add_argument("--max-hot-lines", type=int, default=DEFAULT_MAX_HOT_LINES, help=f"Warn when hot.md exceeds N lines (0 = disable, default: {DEFAULT_MAX_HOT_LINES})")
+    p_lint.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_raw = sub.add_parser("check-raw", help="Compare raw/ files against ingested manifest & sources/*.md")
     p_raw.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_raw.add_argument("--strict", action="store_true", help="Exit with code 1 if any unsynced/modified/missing raw file exists")
+
+    p_mark = sub.add_parser("mark-ingested", help="Compute SHA256/MD5 for raw files and record them in .manifest.json (and index.md)")
+    p_mark.add_argument("raw_paths", nargs="+", help="One or more raw file paths (relative to project root or raw/)")
+    p_mark.add_argument("--source", required=True, help="Compiled source page name (e.g. 2026-12-07_meeting)")
+    p_mark.add_argument("--note", default="", help="Optional short note for the manifest entry")
+    p_mark.add_argument("--date", default=None, help="Ingested date YYYY-MM-DD (default: today)")
+    p_mark.add_argument("--no-index-table", action="store_true", help="Only update wiki/.manifest.json without touching index.md")
+
+    p_log = sub.add_parser("log", help="Atomically prepend a timestamped operation entry to wiki/log.md")
+    p_log.add_argument("op", choices=["distill", "ingest", "query", "lint", "archive"], help="Operation type")
+    p_log.add_argument("title", help="Concise one-line entry title")
+    p_log.add_argument("--files", action="append", default=[], help="Affected wiki/code files (repeatable or comma-separated)")
+    p_log.add_argument("--source", default="", help="Optional source reference")
+    p_log.add_argument("--summary", default="", help="Optional 1-2 sentence summary of changes")
+    p_log.add_argument("--time", default=None, help="Explicit timestamp 'YYYY-MM-DD HH:MM' (default: now)")
 
     p_idx = sub.add_parser("build-index", help="Safely update index.md (preserves content outside AUTO-INDEX markers)")
     p_idx.add_argument("--by", choices=["auto", "dir", "tag"], default="auto", help="Grouping strategy (default: auto)")
     p_idx.add_argument("--stdout", action="store_true", help="Print generated index block without writing")
     p_idx.add_argument("--force", action="store_true", help="Overwrite existing index.md even without markers")
 
-    p_search = sub.add_parser("search", help="Search pages with multi-term AND / regex and line snippets")
+    p_search = sub.add_parser("search", help="Search pages with multi-term AND / regex, kind weighting, and line snippets")
     p_search.add_argument("query", help="Search query (space-separated terms for AND, or regex with --regex)")
     p_search.add_argument("-r", "--regex", action="store_true", help="Treat query as a regular expression")
     p_search.add_argument("-s", "--case-sensitive", action="store_true", help="Case-sensitive match")
+    p_search.add_argument("--type", default=None, help="Filter by page kind (comma-separated: hot,topic,decision,entity,source,log)")
+    p_search.add_argument("--exclude-log", action="store_true", help="Exclude log.md and archive/ from search results")
     p_search.add_argument("--include-archive", action="store_true", help="Also search archive/")
     p_search.add_argument("--max-snippets", type=int, default=5, help="Max matching lines shown per page (default: 5)")
+    p_search.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_arch = sub.add_parser("archive", help="Archive old log.md entries by month (newest-first, deduplicated)")
     p_arch.add_argument("--threshold", type=int, default=50, help="Trigger archiving when entries exceed N (default: 50)")
@@ -1217,8 +1673,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     dispatch = {
+        "brief": cmd_brief,
         "lint": cmd_lint,
         "check-raw": cmd_check_raw,
+        "mark-ingested": cmd_mark_ingested,
+        "log": cmd_log,
         "build-index": cmd_build_index,
         "search": cmd_search,
         "archive": cmd_archive,
