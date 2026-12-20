@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""LLM Project Wiki CLI Helper (v2.1).
+"""LLM Project Wiki CLI Helper (v3.0).
 
-Zero-dependency standard-library utility supporting both:
-- Explicit Karpathy-style layout: <project>/wiki/ + <project>/raw/
-- Legacy hidden layout:           <project>/.ai_wiki/wiki/
+Zero-dependency standard-library utility supporting dual-layer memory:
+- Project Wiki layouts:
+  - Custom config via `.wiki.json` (custom `wiki_dir`, `raw_dir`, `done_suffix`)
+  - Explicit Karpathy-style layout: `<project>/wiki/` + `<project>/raw/`
+  - Legacy hidden layout:           `<project>/.ai_wiki/wiki/`
+- Global Hub (`LLM_WIKI_HUB` > `~/.config/llm-wiki/config.json` > `~/.wiki-hub`)
+  with cross-layer `brief --with-hub`, `search --hub/--with-hub`, and `today`.
 """
 
 from __future__ import annotations
@@ -28,27 +32,114 @@ ASSET_EXTENSIONS = {
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv",
     ".mp3", ".mp4", ".wav", ".m4a", ".mov", ".zip", ".tar", ".gz",
 }
-IGNORED_RAW_NAMES = {".DS_Store", "Thumbs.db", "Desktop.ini", "desktop.ini", ".wikiignore"}
+IGNORED_RAW_NAMES = {".DS_Store", "Thumbs.db", "Desktop.ini", "desktop.ini", ".wikiignore", ".inboxignore", ".gitkeep"}
 IGNORED_RAW_DIRS = {"__MACOSX", ".ipynb_checkpoints", ".git", ".svn", "__pycache__"}
 IGNORED_WIKI_DIRS = {"archive", ".obsidian", ".trash", ".git", "__pycache__"}
 DEFAULT_MAX_HOT_LINES = 150
+DEFAULT_MAX_HOT_CHARS = 4500
 
 AUTO_INDEX_START = "<!-- AUTO-INDEX:START -->"
 AUTO_INDEX_END = "<!-- AUTO-INDEX:END -->"
+MANIFEST_START = "<!-- MANIFEST:START -->"
+MANIFEST_END = "<!-- MANIFEST:END -->"
 RULES_BLOCK_START = "<!-- llm-project-wiki:start -->"
 RULES_BLOCK_END = "<!-- llm-project-wiki:end -->"
+WIKI_CONFIG_NAME = ".wiki.json"
+GLOBAL_CONFIG_PATH = Path("~/.config/llm-wiki/config.json")
+DEFAULT_HUB_PATH = Path("~/.wiki-hub")
+
+# Ensure UTF-8 stdout/stderr on Windows consoles
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 
 @dataclass
 class WikiPaths:
     project_root: Path
     wiki_dir: Path
-    layout: str  # "visible" | "hidden" | "direct"
+    layout: str  # "visible" | "hidden" | "custom"
     purpose_path: Path
     raw_dir: Path
+    done_suffix: str = ""
+    projects_dir: Optional[Path] = None
+    is_hub: bool = False
 
 
-# ── Path Resolution ───────────────────────────────────────────────────────────
+# ── Path & Global Hub Resolution ──────────────────────────────────────────────
+
+def _load_wiki_config(directory: Path) -> Optional[dict]:
+    cfg_path = directory / WIKI_CONFIG_NAME
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _build_paths_from_config(project_root: Path, cfg: dict) -> WikiPaths:
+    wiki_rel = str(cfg.get("wiki_dir", "wiki")).strip() or "wiki"
+    raw_rel = str(cfg.get("raw_dir", "raw")).strip() or "raw"
+    done_suffix = str(cfg.get("done_suffix", "")).strip()
+    purpose_rel = str(cfg.get("purpose", "")).strip()
+    projects_rel = str(cfg.get("projects_dir", "02_projects")).strip()
+    wiki_dir = (project_root / wiki_rel).resolve()
+    raw_dir = (project_root / raw_rel).resolve()
+    purpose_path = (project_root / purpose_rel).resolve() if purpose_rel else (wiki_dir / "purpose.md")
+    proj_cand = (project_root / projects_rel).resolve() if projects_rel else None
+    projects_dir = proj_cand if (proj_cand and proj_cand.is_dir()) else None
+    return WikiPaths(
+        project_root=project_root.resolve(),
+        wiki_dir=wiki_dir,
+        layout="custom",
+        purpose_path=purpose_path,
+        raw_dir=raw_dir,
+        done_suffix=done_suffix,
+        projects_dir=projects_dir,
+        is_hub=bool(cfg.get("hub_mode", False)),
+    )
+
+
+def resolve_hub_root() -> Optional[Path]:
+    """Locate Global Hub via LLM_WIKI_HUB > ~/.config/llm-wiki/config.json > ~/.wiki-hub."""
+    env_hub = os.environ.get("LLM_WIKI_HUB", "").strip()
+    if env_hub:
+        cand = Path(env_hub).expanduser().resolve()
+        if cand.is_dir():
+            return cand
+
+    cfg_file = GLOBAL_CONFIG_PATH.expanduser()
+    if cfg_file.is_file():
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                raw_hub = str(data.get("hub_path", "") or data.get("hub", "")).strip()
+                if raw_hub:
+                    cand = Path(raw_hub).expanduser().resolve()
+                    if cand.is_dir():
+                        return cand
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    default_hub = DEFAULT_HUB_PATH.expanduser().resolve()
+    if default_hub.is_dir():
+        return default_hub
+    return None
+
+
+def resolve_hub_paths() -> Optional[WikiPaths]:
+    hub_root = resolve_hub_root()
+    if hub_root is None:
+        return None
+    paths = resolve_wiki_paths(str(hub_root), exit_on_error=False)
+    if paths is not None:
+        paths.is_hub = True
+    return paths
+
 
 def _has_wiki_markers(candidate: Path) -> bool:
     if not candidate.is_dir():
@@ -62,11 +153,35 @@ def _has_wiki_markers(candidate: Path) -> bool:
     return False
 
 
-def resolve_wiki_paths(root: Optional[str] = None) -> WikiPaths:
-    """Locate wiki directory by searching upward from root (or cwd)."""
+def resolve_wiki_paths(
+    root: Optional[str] = None,
+    *,
+    use_hub: bool = False,
+    exit_on_error: bool = True,
+) -> Optional[WikiPaths]:
+    """Locate wiki directory by searching upward from root (or cwd), or resolve Global Hub."""
+    if use_hub:
+        hub_paths = resolve_hub_paths()
+        if hub_paths is not None:
+            return hub_paths
+        if exit_on_error:
+            print(
+                "Error: Global Hub not found. Set LLM_WIKI_HUB, ~/.config/llm-wiki/config.json, or create ~/.wiki-hub.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        return None
+
     start = Path(root).expanduser().resolve() if root else Path.cwd().resolve()
     if start.is_file():
         start = start.parent
+
+    # If root points directly to a directory containing .wiki.json
+    direct_cfg = _load_wiki_config(start)
+    if direct_cfg is not None:
+        built = _build_paths_from_config(start, direct_cfg)
+        if built.wiki_dir.is_dir():
+            return built
 
     # If user explicitly pointed directly at a wiki directory
     if root and _has_wiki_markers(start) and start.name == "wiki":
@@ -97,6 +212,12 @@ def resolve_wiki_paths(root: Optional[str] = None) -> WikiPaths:
     # Walk upward from start to filesystem root (stop at .git after checking it)
     current = start
     while True:
+        cfg = _load_wiki_config(current)
+        if cfg is not None:
+            built = _build_paths_from_config(current, cfg)
+            if built.wiki_dir.is_dir():
+                return built
+
         visible_wiki = current / "wiki"
         hidden_wiki = current / ".ai_wiki" / "wiki"
 
@@ -129,12 +250,14 @@ def resolve_wiki_paths(root: Optional[str] = None) -> WikiPaths:
             break
         current = current.parent
 
-    print(
-        f"Error: Neither 'wiki/' nor '.ai_wiki/wiki/' found from {start}. "
-        "Run 'init' or pass --root <project_dir>.",
-        file=sys.stderr,
-    )
-    sys.exit(1)
+    if exit_on_error:
+        print(
+            f"Error: Neither '.wiki.json', 'wiki/', nor '.ai_wiki/wiki/' found from {start}. "
+            "Run 'init', pass --root <project_dir>, or use --hub.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return None
 
 
 # ── Markdown & Frontmatter Parsing ────────────────────────────────────────────
@@ -436,16 +559,24 @@ def collect_ingested_manifest(paths: WikiPaths, files: Dict[str, dict]) -> Dict[
                 ingested.setdefault(norm, {"source": rel_key, "sha256": None, "md5": None})
 
     # 2. From index.md table / inline code entries referencing specific raw/... files
+    raw_prefixes = {"raw/", ".ai_wiki/raw/"}
+    try:
+        cur_raw_rel = paths.raw_dir.resolve().relative_to(paths.project_root.resolve()).as_posix().rstrip("/")
+        if cur_raw_rel:
+            raw_prefixes.add(cur_raw_rel + "/")
+    except ValueError:
+        pass
+
     index_data = files.get("index")
     if index_data:
         for line in index_data["content"].splitlines():
-            # Match backtick paths like `raw/foo/bar.jpg` (skip directory names like `raw/` or globs)
+            # Match backtick paths like `raw/foo/bar.jpg` or `00_inbox/foo.md`
             raw_matches: List[Tuple[str, int, int]] = []
             for match in re.finditer(r"`([^`\n]+)`", line):
                 cand = _normalize_raw_relpath(match.group(1))
                 if not cand or cand.endswith("/") or "*" in cand:
                     continue
-                if cand.startswith("raw/") or cand.startswith(".ai_wiki/raw/"):
+                if any(cand.startswith(pref) for pref in raw_prefixes):
                     raw_matches.append((cand, match.start(), match.end()))
 
             for idx_m, (cand, _, end_pos) in enumerate(raw_matches):
@@ -466,14 +597,18 @@ def collect_ingested_manifest(paths: WikiPaths, files: Dict[str, dict]) -> Dict[
         try:
             raw_map = json.loads(manifest_json.read_text(encoding="utf-8"))
             if isinstance(raw_map, dict):
-                for k, v in raw_map.items():
+                entries = raw_map.get("files") if isinstance(raw_map.get("files"), dict) else raw_map
+                for k, v in entries.items():
+                    if not isinstance(v, dict):
+                        continue
                     norm = _normalize_raw_relpath(k)
                     rec = ingested.setdefault(norm, {"source": ".manifest.json", "sha256": None, "md5": None})
-                    if isinstance(v, dict):
-                        if v.get("sha256"):
-                            rec["sha256"] = str(v["sha256"]).lower()
-                        if v.get("md5"):
-                            rec["md5"] = str(v["md5"]).lower()
+                    if v.get("sha256"):
+                        rec["sha256"] = str(v["sha256"]).lower()
+                    if v.get("md5"):
+                        rec["md5"] = str(v["md5"]).lower()
+                    if v.get("source"):
+                        rec["source"] = str(v["source"])
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -481,15 +616,16 @@ def collect_ingested_manifest(paths: WikiPaths, files: Dict[str, dict]) -> Dict[
 
 
 def _load_wikiignore_patterns(raw_dir: Path) -> List[str]:
-    ignore_file = raw_dir / ".wikiignore"
-    if not ignore_file.is_file():
-        return []
     patterns: List[str] = []
-    for raw_line in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
+    for fname in (".wikiignore", ".inboxignore"):
+        ignore_file = raw_dir / fname
+        if not ignore_file.is_file():
             continue
-        patterns.append(line.replace("\\", "/"))
+        for raw_line in ignore_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            patterns.append(line.replace("\\", "/"))
     return patterns
 
 
@@ -600,7 +736,7 @@ def inspect_raw_status(paths: WikiPaths, files: Dict[str, dict]) -> dict:
 # ── Command: check-raw ────────────────────────────────────────────────────────
 
 def cmd_check_raw(args: argparse.Namespace) -> int:
-    paths = resolve_wiki_paths(args.root)
+    paths = resolve_wiki_paths(args.root, use_hub=getattr(args, "hub", False))
     files = scan_wiki_files(paths.wiki_dir)
     status = inspect_raw_status(paths, files)
 
@@ -609,11 +745,11 @@ def cmd_check_raw(args: argparse.Namespace) -> int:
         return 1 if (args.strict and (status["new"] or status["modified"] or status["missing"])) else 0
 
     if not status["raw_dir_exists"]:
-        print(f"No raw/ directory found at {paths.raw_dir}. Nothing to ingest.")
+        print(f"No raw directory found at {paths.raw_dir}. Nothing to ingest.")
         return 0
 
     print("=== Raw Source Sync Status ===")
-    print(f"Raw dir : {paths.raw_dir}")
+    print(f"Raw dir : {paths.raw_dir}" + (f" (done_suffix={paths.done_suffix})" if paths.done_suffix else ""))
     print(f"Tracked : {status['synced']}/{status['total_raw']} synced")
 
     if status["new"]:
@@ -642,7 +778,7 @@ def cmd_check_raw(args: argparse.Namespace) -> int:
 # ── Command: lint ─────────────────────────────────────────────────────────────
 
 def cmd_lint(args: argparse.Namespace) -> int:
-    paths = resolve_wiki_paths(args.root)
+    paths = resolve_wiki_paths(args.root, use_hub=getattr(args, "hub", False))
     files = scan_wiki_files(paths.wiki_dir, include_archive=False)
     by_basename, by_alias = _build_target_resolver(files)
 
@@ -731,10 +867,15 @@ def cmd_lint(args: argparse.Namespace) -> int:
         if re.search(r"^\|\s*(Fact|事实)\s*\|", ov_body, re.MULTILINE | re.IGNORECASE):
             overview_has_snapshot = True
 
-    # 8. hot.md bloat check (guard cold-start token budget)
+    # 8. hot.md bloat check (guard cold-start token budget: lines & chars)
     max_hot_lines = getattr(args, "max_hot_lines", DEFAULT_MAX_HOT_LINES)
-    hot_lines = len(files["hot"]["content"].splitlines()) if "hot" in files else 0
-    hot_bloat = max_hot_lines > 0 and hot_lines > max_hot_lines
+    max_hot_chars = getattr(args, "max_hot_chars", DEFAULT_MAX_HOT_CHARS)
+    hot_content = files["hot"]["content"] if "hot" in files else ""
+    hot_lines = len(hot_content.splitlines()) if hot_content else 0
+    hot_chars = len(hot_content)
+    hot_lines_bloat = max_hot_lines > 0 and hot_lines > max_hot_lines
+    hot_chars_bloat = max_hot_chars > 0 and hot_chars > max_hot_chars
+    hot_bloat = hot_lines_bloat or hot_chars_bloat
 
     # 9. Knowledge debt summary (Deprecated callouts & TODO placeholders, info-only)
     deprecated_hits: List[Tuple[str, int]] = []
@@ -789,6 +930,8 @@ def cmd_lint(args: argparse.Namespace) -> int:
             "stale_stubs": [{"page": f"{r}.md", "age_days": a, "source": s} for r, a, s in stale_stubs],
             "hot_lines": hot_lines,
             "max_hot_lines": max_hot_lines,
+            "hot_chars": hot_chars,
+            "max_hot_chars": max_hot_chars,
             "hot_bloat": hot_bloat,
             "raw_status": raw_status,
             "debt": {
@@ -844,7 +987,12 @@ def cmd_lint(args: argparse.Namespace) -> int:
             print(f"  - {rel_key}.md ({age} days old via {src_lbl})")
 
     if hot_bloat:
-        print(f"\n🟡 hot.md Bloat: {hot_lines} lines (limit: {max_hot_lines}).")
+        reasons = []
+        if hot_lines_bloat:
+            reasons.append(f"{hot_lines} lines (limit: {max_hot_lines})")
+        if hot_chars_bloat:
+            reasons.append(f"{hot_chars} chars (limit: {max_hot_chars})")
+        print(f"\n🟡 hot.md Bloat: {', '.join(reasons)}.")
         print("  Fix: move durable details to topics/ or decisions/ and keep hot.md concise.")
 
     if raw_status["raw_dir_exists"]:
@@ -884,22 +1032,28 @@ def _format_section_title(key: str) -> str:
         "topics": "Topics",
         "decisions": "Decisions",
         "sources": "Sources",
+        "lab": "Lab",
+        "lab/sources": "Lab Sources",
+        "rules": "Rules",
+        "learning": "Learning",
+        "career": "Career",
         "general": "General",
         "untagged": "Untagged",
     }
     return pretty.get(key.lower(), key)
 
 
-def _render_index_block(content_pages: Dict[str, dict], mode: str) -> str:
+def _render_index_block(content_pages: Dict[str, dict], mode: str, paths: Optional[WikiPaths] = None) -> str:
     has_subdirs = any(bool(v["category"]) for v in content_pages.values())
     use_dir = mode == "dir" or (mode == "auto" and has_subdirs)
 
     groups: Dict[str, List[str]] = {}
     if use_dir:
         for rel_key, data in content_pages.items():
-            cat = data["category"] or "general"
+            # Preserve nested subdirs (e.g., lab/sources) while keeping top-level dirs intact
+            cat = rel_key.rsplit("/", 1)[0] if "/" in rel_key else "general"
             groups.setdefault(cat, []).append(rel_key)
-        order = ["entities", "decisions", "topics", "sources", "general"]
+        order = ["entities", "decisions", "topics", "sources", "lab", "lab/sources", "rules", "learning", "career", "general"]
         sorted_keys = [k for k in order if k in groups] + sorted(k for k in groups if k not in order)
     else:
         for rel_key, data in content_pages.items():
@@ -929,15 +1083,28 @@ def _render_index_block(content_pages: Dict[str, dict], mode: str) -> str:
                 lines.append(f"- [[{link_name}]]")
         lines.append("")
 
+    # Optional Hub project cards section
+    if paths and paths.projects_dir and paths.projects_dir.is_dir():
+        proj_cards = sorted(paths.projects_dir.glob("*/project.md"))
+        if proj_cards:
+            proj_rel = paths.projects_dir.relative_to(paths.project_root).as_posix()
+            lines.append(f"## Projects (`{proj_rel}/*/project.md`)\n")
+            for pc in proj_cards:
+                fm = parse_frontmatter(pc.read_text(encoding="utf-8", errors="replace"))
+                summary = str(fm.get("summary", "")).strip() or "(project card)"
+                pname = pc.parent.name
+                lines.append(f"- `{pname}` (`{proj_rel}/{pname}/project.md`) — {summary}")
+            lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
 def cmd_build_index(args: argparse.Namespace) -> int:
-    paths = resolve_wiki_paths(args.root)
+    paths = resolve_wiki_paths(args.root, use_hub=getattr(args, "hub", False))
     files = scan_wiki_files(paths.wiki_dir, include_archive=False)
     content_pages = {k: v for k, v in files.items() if v["basename"] not in SPECIAL_PAGES}
 
-    generated = _render_index_block(content_pages, args.by)
+    generated = _render_index_block(content_pages, args.by, paths=paths)
     wrapped = f"{AUTO_INDEX_START}\n{generated}{AUTO_INDEX_END}"
 
     if args.stdout:
@@ -1019,9 +1186,63 @@ def _page_kind(data: dict) -> str:
     return "general"
 
 
+def _search_single_wiki(
+    paths: WikiPaths,
+    scope: str,
+    patterns: Sequence[re.Pattern],
+    allowed_types: Optional[Set[str]],
+    exclude_log: bool,
+    include_archive: bool,
+) -> List[Tuple[int, str, str, str, List[Tuple[int, str]]]]:
+    files = scan_wiki_files(paths.wiki_dir, include_archive=include_archive)
+    results: List[Tuple[int, str, str, str, List[Tuple[int, str]]]] = []
+    for rel_key, data in files.items():
+        kind = _page_kind(data)
+        if exclude_log and kind in ("log", "archive"):
+            continue
+        if allowed_types and kind not in allowed_types:
+            continue
+
+        haystack = f"{rel_key}\n{data['title']}\n{' '.join(data['tags'])}\n{' '.join(data['aliases'])}\n{data['content']}"
+        if not all(p.search(haystack) for p in patterns):
+            continue
+
+        line_hits: List[Tuple[int, str]] = []
+        for idx, line in enumerate(data["content"].splitlines(), 1):
+            if any(p.search(line) for p in patterns):
+                snippet = line.strip()
+                if len(snippet) > 120:
+                    snippet = snippet[:117] + "..."
+                line_hits.append((idx, snippet))
+
+        score = min(len(line_hits), 15) + _KIND_WEIGHT.get(kind, 8)
+        meta_text = f"{rel_key} {data['title']} {' '.join(data['tags'])} {' '.join(data['aliases'])}"
+        if any(p.search(meta_text) for p in patterns):
+            score += 10
+        results.append((score, scope, rel_key, kind, line_hits))
+
+    # Also search hub project cards if present and allowed
+    if paths.projects_dir and paths.projects_dir.is_dir() and (not allowed_types or "project" in allowed_types):
+        for pc in sorted(paths.projects_dir.glob("*/project.md")):
+            content = pc.read_text(encoding="utf-8", errors="replace")
+            rel_key = pc.relative_to(paths.project_root).as_posix()[:-3]
+            if not all(p.search(f"{rel_key}\n{content}") for p in patterns):
+                continue
+            line_hits = []
+            for idx, line in enumerate(content.splitlines(), 1):
+                if any(p.search(line) for p in patterns):
+                    snippet = line.strip()
+                    if len(snippet) > 120:
+                        snippet = snippet[:117] + "..."
+                    line_hits.append((idx, snippet))
+            score = min(len(line_hits), 15) + 16
+            results.append((score, scope, rel_key, "project", line_hits))
+    return results
+
+
 def cmd_search(args: argparse.Namespace) -> int:
-    paths = resolve_wiki_paths(args.root)
-    files = scan_wiki_files(paths.wiki_dir, include_archive=args.include_archive)
+    use_hub = getattr(args, "hub", False)
+    with_hub = getattr(args, "with_hub", False)
 
     flags = 0 if args.case_sensitive else re.IGNORECASE
     if args.regex:
@@ -1043,35 +1264,28 @@ def cmd_search(args: argparse.Namespace) -> int:
         allowed_types = {t.strip().lower() for t in type_arg.split(",") if t.strip()}
     exclude_log = getattr(args, "exclude_log", False)
 
-    results: List[Tuple[int, str, str, List[Tuple[int, str]]]] = []
-    for rel_key, data in files.items():
-        kind = _page_kind(data)
-        if exclude_log and kind in ("log", "archive"):
-            continue
-        if allowed_types and kind not in allowed_types:
-            continue
+    targets: List[Tuple[str, WikiPaths]] = []
+    if use_hub:
+        hub_paths = resolve_wiki_paths(args.root, use_hub=True)
+        targets.append(("hub", hub_paths))
+    else:
+        proj_paths = resolve_wiki_paths(args.root)
+        targets.append(("project", proj_paths))
+        if with_hub:
+            hub_paths = resolve_hub_paths()
+            if hub_paths and hub_paths.wiki_dir.resolve() != proj_paths.wiki_dir.resolve():
+                targets.append(("hub", hub_paths))
 
-        haystack = f"{rel_key}\n{data['title']}\n{' '.join(data['tags'])}\n{' '.join(data['aliases'])}\n{data['content']}"
-        if not all(p.search(haystack) for p in patterns):
-            continue
+    results: List[Tuple[int, str, str, str, List[Tuple[int, str]]]] = []
+    for scope, wpaths in targets:
+        results.extend(
+            _search_single_wiki(
+                wpaths, scope, patterns, allowed_types, exclude_log, args.include_archive
+            )
+        )
 
-        # Collect matching lines with line numbers
-        line_hits: List[Tuple[int, str]] = []
-        for idx, line in enumerate(data["content"].splitlines(), 1):
-            if any(p.search(line) for p in patterns):
-                snippet = line.strip()
-                if len(snippet) > 120:
-                    snippet = snippet[:117] + "..."
-                line_hits.append((idx, snippet))
-
-        # Rank high-density pages (hot/decisions/topics/entities) and title/tag hits above verbose logs
-        score = min(len(line_hits), 15) + _KIND_WEIGHT.get(kind, 8)
-        meta_text = f"{rel_key} {data['title']} {' '.join(data['tags'])} {' '.join(data['aliases'])}"
-        if any(p.search(meta_text) for p in patterns):
-            score += 10
-        results.append((score, rel_key, kind, line_hits))
-
-    results.sort(key=lambda r: (-r[0], r[1]))
+    results.sort(key=lambda r: (-r[0], r[1], r[2]))
+    multi_scope = len(targets) > 1
 
     if getattr(args, "json", False):
         payload = {
@@ -1079,21 +1293,23 @@ def cmd_search(args: argparse.Namespace) -> int:
             "count": len(results),
             "results": [
                 {
+                    "scope": scope,
                     "page": rel_key,
                     "kind": kind,
                     "score": score,
                     "matches": [{"line": ln, "snippet": sn} for ln, sn in hits[: args.max_snippets]],
                     "total_matches": len(hits),
                 }
-                for score, rel_key, kind, hits in results
+                for score, scope, rel_key, kind, hits in results
             ],
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     print(f"=== Search Results for '{args.query}' ({len(results)} page(s)) ===")
-    for _, rel_key, _, hits in results:
-        print(f"- [[{rel_key}]] ({len(hits)} line match(es))")
+    for _, scope, rel_key, _, hits in results:
+        prefix = f"[{scope}] " if multi_scope else ""
+        print(f"- {prefix}[[{rel_key}]] ({len(hits)} line match(es))")
         for lineno, snippet in hits[: args.max_snippets]:
             print(f"    L{lineno}: {snippet}")
         if len(hits) > args.max_snippets:
@@ -1141,7 +1357,7 @@ def _entry_sort_key(entry: str) -> Tuple[str, str]:
 
 
 def cmd_archive(args: argparse.Namespace) -> int:
-    paths = resolve_wiki_paths(args.root)
+    paths = resolve_wiki_paths(args.root, use_hub=getattr(args, "hub", False))
     log_path = paths.wiki_dir / "log.md"
     if not log_path.is_file():
         print(f"No log.md found at {log_path}, nothing to archive.")
@@ -1212,7 +1428,7 @@ def cmd_archive(args: argparse.Namespace) -> int:
 # ── Command: log ──────────────────────────────────────────────────────────────
 
 def cmd_log(args: argparse.Namespace) -> int:
-    paths = resolve_wiki_paths(args.root)
+    paths = resolve_wiki_paths(args.root, use_hub=getattr(args, "hub", False))
     log_path = paths.wiki_dir / "log.md"
     ts = args.time or datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -1271,14 +1487,49 @@ def _resolve_raw_target(paths: WikiPaths, raw_arg: str) -> Tuple[str, Path]:
     raise FileNotFoundError(f"Raw file not found: {raw_arg}")
 
 
+def _apply_done_suffix(path: Path, suffix: str) -> Path:
+    if not suffix or path.stem.endswith(suffix):
+        return path
+    return path.with_name(f"{path.stem}{suffix}{path.suffix}")
+
+
+def _render_manifest_table_from_dict(manifest: Dict[str, dict]) -> str:
+    if not manifest:
+        return "_No ingested files yet._"
+    lines = [
+        "| Raw File | Digest | Date | Source |",
+        "| :--- | :--- | :--- | :--- |",
+    ]
+    for rel, meta in sorted(manifest.items()):
+        sha12 = str(meta.get("sha256", ""))[:12]
+        note = str(meta.get("note", "")).strip()
+        note_col = f"`sha256:{sha12}`" + (f"（{note}）" if note else "")
+        dt = str(meta.get("ingested_at", "-"))
+        src = str(meta.get("source", "-")).strip()
+        src_link = src if src.startswith("[[") else f"[[{src}]]"
+        lines.append(f"| `{rel}` | {note_col} | {dt} | {src_link} |")
+    return "\n".join(lines)
+
+
 def _update_index_manifest_table(
     index_path: Path,
     records: List[Tuple[str, str, str, str, str]],
+    full_manifest: Optional[Dict[str, dict]] = None,
 ) -> bool:
-    """Idempotently upsert rows into index.md's Ingested Raw Manifest table if present."""
+    """Idempotently upsert rows into index.md's Manifest block or trailing markdown table."""
     if not index_path.is_file():
         return False
-    lines = index_path.read_text(encoding="utf-8").splitlines()
+    raw_text = index_path.read_text(encoding="utf-8")
+
+    # Prefer explicit MANIFEST markers if present
+    if MANIFEST_START in raw_text and MANIFEST_END in raw_text and full_manifest is not None:
+        table_md = _render_manifest_table_from_dict(full_manifest)
+        block = f"{MANIFEST_START}\n{table_md}\n{MANIFEST_END}"
+        pattern = re.compile(re.escape(MANIFEST_START) + r".*?" + re.escape(MANIFEST_END), re.DOTALL)
+        index_path.write_text(pattern.sub(lambda _: block, raw_text, count=1), encoding="utf-8")
+        return True
+
+    lines = raw_text.splitlines()
 
     # Locate the last markdown table separator (typical manifest table at bottom of index.md)
     sep_idx: Optional[int] = None
@@ -1312,7 +1563,7 @@ def _update_index_manifest_table(
 
 
 def cmd_mark_ingested(args: argparse.Namespace) -> int:
-    paths = resolve_wiki_paths(args.root)
+    paths = resolve_wiki_paths(args.root, use_hub=getattr(args, "hub", False))
     manifest_path = paths.wiki_dir / ".manifest.json"
 
     manifest: Dict[str, dict] = {}
@@ -1320,7 +1571,8 @@ def cmd_mark_ingested(args: argparse.Namespace) -> int:
         try:
             loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
-                manifest = loaded
+                entries = loaded.get("files") if isinstance(loaded.get("files"), dict) else loaded
+                manifest = {k: v for k, v in entries.items() if isinstance(v, dict)}
         except (OSError, json.JSONDecodeError):
             manifest = {}
 
@@ -1331,13 +1583,35 @@ def cmd_mark_ingested(args: argparse.Namespace) -> int:
     date_str = args.date or datetime.now().strftime("%Y-%m-%d")
     note = (args.note or "").strip()
 
+    explicit_suffix = getattr(args, "done_suffix", None)
+    no_rename = getattr(args, "no_rename", False)
+    effective_suffix = "" if no_rename else (explicit_suffix if explicit_suffix is not None else paths.done_suffix)
+
     table_records: List[Tuple[str, str, str, str, str]] = []
+    renamed_log: List[Tuple[str, str]] = []
     for raw_arg in args.raw_paths:
         try:
-            rel, full = _resolve_raw_target(paths, raw_arg)
+            old_rel, full = _resolve_raw_target(paths, raw_arg)
         except FileNotFoundError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
+
+        rel = old_rel
+        if effective_suffix:
+            target = _apply_done_suffix(full, effective_suffix)
+            if target != full:
+                if target.exists():
+                    print(f"Error: Rename target already exists: {target}", file=sys.stderr)
+                    return 1
+                full.rename(target)
+                full = target
+                try:
+                    rel = full.resolve().relative_to(paths.project_root.resolve()).as_posix()
+                except ValueError:
+                    rel = full.name
+                manifest.pop(old_rel, None)
+                renamed_log.append((old_rel, rel))
+
         sha256, md5 = compute_file_hashes(full)
         manifest[rel] = {
             "sha256": sha256,
@@ -1355,29 +1629,39 @@ def cmd_mark_ingested(args: argparse.Namespace) -> int:
 
     table_updated = False
     if not args.no_index_table:
-        table_updated = _update_index_manifest_table(paths.wiki_dir / "index.md", table_records)
+        table_updated = _update_index_manifest_table(
+            paths.wiki_dir / "index.md", table_records, full_manifest=ordered_manifest
+        )
 
     print(f"✅ Recorded {len(table_records)} raw file(s) in {manifest_path.name}" + (" and index.md." if table_updated else "."))
+    for old_r, new_r in renamed_log:
+        print(f"  ↪ renamed: {old_r} -> {new_r}")
     for rel, sha12, _, _, src in table_records:
         print(f"  - {rel} (sha256:{sha12}) -> {src}")
     return 0
 
 
-# ── Command: brief ────────────────────────────────────────────────────────────
+# ── Command: brief & today ────────────────────────────────────────────────────
 
 def _strip_manifest_section(index_text: str) -> str:
     """Trim verbose Raw Manifest tables from index.md for compact cold-start output."""
+    if MANIFEST_START in index_text and MANIFEST_END in index_text:
+        index_text = re.sub(
+            re.escape(MANIFEST_START) + r".*?" + re.escape(MANIFEST_END),
+            "_(manifest omitted in brief)_",
+            index_text,
+            flags=re.DOTALL,
+        )
     lines = index_text.splitlines()
     out: List[str] = []
     for line in lines:
-        if re.match(r"^##\s+.*(Ingested Raw Manifest|已摄入原始文件清单)", line, re.IGNORECASE):
+        if re.match(r"^##\s+.*(Ingested Raw Manifest|已摄入原始文件清单|已消化原件清单)", line, re.IGNORECASE):
             break
         out.append(line)
     return "\n".join(out).rstrip()
 
 
-def cmd_brief(args: argparse.Namespace) -> int:
-    paths = resolve_wiki_paths(args.root)
+def _collect_brief_bundle(paths: WikiPaths) -> dict:
     files = scan_wiki_files(paths.wiki_dir, include_archive=False)
     raw_status = inspect_raw_status(paths, files)
 
@@ -1406,36 +1690,112 @@ def cmd_brief(args: argparse.Namespace) -> int:
         "raw_modified": len(raw_status["modified"]),
         "raw_missing": len(raw_status["missing"]),
     }
+    return {
+        "meta": meta,
+        "raw_status": raw_status,
+        "purpose": purpose_text,
+        "hot": hot_text,
+        "index": index_compact,
+    }
+
+
+def cmd_brief(args: argparse.Namespace) -> int:
+    use_hub = getattr(args, "hub", False)
+    with_hub = getattr(args, "with_hub", False)
+    compact = getattr(args, "compact", False)
+    project_card_id = getattr(args, "project", None)
+
+    paths = resolve_wiki_paths(args.root, use_hub=use_hub)
+    bundle = _collect_brief_bundle(paths)
+
+    hub_bundle = None
+    if with_hub and not use_hub:
+        hub_paths = resolve_hub_paths()
+        if hub_paths and hub_paths.wiki_dir.resolve() != paths.wiki_dir.resolve():
+            hub_bundle = _collect_brief_bundle(hub_paths)
+
+    project_card_text = ""
+    if project_card_id:
+        search_roots = [paths]
+        if hub_bundle:
+            hp = resolve_hub_paths()
+            if hp:
+                search_roots.append(hp)
+        found_card: Optional[Path] = None
+        for cand_paths in search_roots:
+            if cand_paths.projects_dir:
+                cand = cand_paths.projects_dir / project_card_id / "project.md"
+                if cand.is_file():
+                    found_card = cand
+                    break
+        if found_card is None:
+            print(f"Error: Project card '{project_card_id}' not found.", file=sys.stderr)
+            return 1
+        project_card_text = found_card.read_text(encoding="utf-8", errors="replace").strip()
 
     if args.json:
         payload = {
-            "meta": meta,
-            "purpose": purpose_text,
-            "hot": hot_text,
-            "index": index_compact,
-            "raw_new_paths": [item["path"] for item in raw_status["new"]],
+            "meta": bundle["meta"],
+            "compact": compact,
+            "hot": bundle["hot"],
+            "raw_new_paths": [item["path"] for item in bundle["raw_status"]["new"]],
         }
+        if not compact:
+            payload["purpose"] = bundle["purpose"]
+            payload["index"] = bundle["index"]
+        if hub_bundle is not None:
+            hub_payload = {
+                "meta": hub_bundle["meta"],
+                "hot": hub_bundle["hot"],
+            }
+            if not compact:
+                hub_payload["purpose"] = hub_bundle["purpose"]
+                hub_payload["index"] = hub_bundle["index"]
+            payload["hub"] = hub_payload
+        if project_card_text:
+            payload["project_card"] = {"id": project_card_id, "content": project_card_text}
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    sections: List[str] = [
+    meta = bundle["meta"]
+    raw_status = bundle["raw_status"]
+    sections: List[str] = []
+
+    if hub_bundle is not None:
+        hmeta = hub_bundle["meta"]
+        sections.append("=== Global Hub Context (Cross-Project Shared Layer) ===")
+        sections.append(
+            f"Hub   : {hmeta['project_root']} (pages={hmeta['total_pages']}, hot_lines={hmeta['hot_lines']}, "
+            f"inbox_new={hmeta['raw_new']})"
+        )
+        if hub_bundle["hot"]:
+            sections.append("\n--- [Hub] hot.md ---\n" + hub_bundle["hot"])
+        if not compact and hub_bundle["index"]:
+            sections.append("\n--- [Hub] index.md (navigation) ---\n" + hub_bundle["index"])
+        sections.append("\n" + "=" * 60 + "\n")
+
+    sections.extend([
         "=== LLM Project Wiki Cold-Start Brief ===",
-        f"Root  : {paths.project_root} (layout={paths.layout}, pages={len(files)}, hot_lines={hot_lines})",
-    ]
+        f"Root  : {paths.project_root} (layout={paths.layout}, pages={meta['total_pages']}, hot_lines={meta['hot_lines']})",
+    ])
     if raw_status["raw_dir_exists"]:
         sections.append(
             f"Raw   : {raw_status['synced']}/{raw_status['total_raw']} synced "
             f"(new={len(raw_status['new'])}, modified={len(raw_status['modified'])}, missing={len(raw_status['missing'])})"
         )
-    if warning_count:
-        sections.append(f"Notes : {warning_count} [!warning] deprecated/conflict callout(s) across wiki")
+    if meta["warning_callouts"]:
+        sections.append(f"Notes : {meta['warning_callouts']} [!warning] deprecated/conflict callout(s) across wiki")
 
-    if purpose_text:
-        sections.append("\n--- purpose.md ---\n" + purpose_text)
-    if hot_text:
-        sections.append("\n--- hot.md ---\n" + hot_text)
-    if index_compact:
-        sections.append("\n--- index.md (navigation) ---\n" + index_compact)
+    if not compact and bundle["purpose"]:
+        sections.append("\n--- purpose.md ---\n" + bundle["purpose"])
+    if bundle["hot"]:
+        sections.append("\n--- hot.md ---\n" + bundle["hot"])
+    if not compact and bundle["index"]:
+        sections.append("\n--- index.md (navigation) ---\n" + bundle["index"])
+    if compact:
+        sections.append("\n[compact mode: purpose.md & index.md omitted; drop --compact or run 'search' for full navigation]")
+    if project_card_text:
+        sections.append(f"\n--- project.md ({project_card_id}) ---\n" + project_card_text)
 
     output = "\n".join(sections)
     max_chars = args.max_chars
@@ -1443,6 +1803,51 @@ def cmd_brief(args: argparse.Namespace) -> int:
         omitted = len(output) - max_chars
         output = output[:max_chars].rstrip() + f"\n\n... [truncated {omitted} chars; pass --max-chars 0 for full brief]"
     print(output)
+    return 0
+
+
+def cmd_today(args: argparse.Namespace) -> int:
+    use_hub = getattr(args, "hub", False)
+    if use_hub:
+        paths = resolve_wiki_paths(args.root, use_hub=True)
+    else:
+        paths = resolve_wiki_paths(args.root, exit_on_error=False)
+        if paths is None:
+            paths = resolve_wiki_paths(None, use_hub=True)
+
+    files = scan_wiki_files(paths.wiki_dir, include_archive=False)
+    raw_status = inspect_raw_status(paths, files)
+    hot_text = files["hot"]["content"].strip() if "hot" in files else ""
+
+    if getattr(args, "json", False):
+        payload = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "root": str(paths.project_root),
+            "is_hub": paths.is_hub,
+            "inbox_new": len(raw_status["new"]),
+            "inbox_modified": len(raw_status["modified"]),
+            "inbox_synced": raw_status["synced"],
+            "new_files": [x["path"] for x in raw_status["new"]],
+            "hot": hot_text,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"=== Today Snapshot ({datetime.now().strftime('%Y-%m-%d %H:%M')}) ===")
+    print(f"Root  : {paths.project_root}")
+    if raw_status["raw_dir_exists"]:
+        print(
+            f"Inbox : new={len(raw_status['new'])} | modified={len(raw_status['modified'])} | "
+            f"synced={raw_status['synced']}/{raw_status['total_raw']}"
+        )
+        if raw_status["new"]:
+            for item in raw_status["new"][:10]:
+                print(f"  - [NEW] {item['path']}")
+    print("")
+    if hot_text:
+        print(hot_text)
+    else:
+        print("(No hot.md found)")
     return 0
 
 
@@ -1599,38 +2004,58 @@ def cmd_init(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wiki_helper.py",
-        description="LLM Project Wiki v2.1 CLI — brief, lint, log, mark-ingested, index, search, archive, raw-sync, and init.",
+        description="LLM Project Wiki v3.0 CLI — dual-layer memory (Project Wiki + Global Hub): brief, today, lint, log, mark-ingested, index, search, archive, check-raw, and init.",
     )
     parser.add_argument(
         "--root",
         default=None,
         help="Project root (or wiki directory). Defaults to upward auto-detection from cwd.",
     )
+    parser.add_argument(
+        "--hub",
+        action="store_true",
+        help="Operate directly on Global Hub (LLM_WIKI_HUB > ~/.config/llm-wiki/config.json > ~/.wiki-hub).",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_brief = sub.add_parser("brief", help="Output one-shot cold-start context (purpose + hot + compact index + raw summary)")
+    p_brief.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Load Global Hub brief directly")
+    p_brief.add_argument("--with-hub", action="store_true", help="Prepend Global Hub shared context before current project brief")
+    p_brief.add_argument("--compact", action="store_true", help="Lightweight mode: omit purpose.md and index.md, output metadata + hot.md only")
+    p_brief.add_argument("--project", default=None, help="Append isolated project card (<projects_dir>/<id>/project.md)")
     p_brief.add_argument("--max-chars", type=int, default=12000, help="Character budget for brief output (0 = unlimited, default: 12000)")
     p_brief.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
+    p_today = sub.add_parser("today", help="Show current hot.md priorities and pending inbox/raw count (defaults to Hub if outside a project)")
+    p_today.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Target Global Hub")
+    p_today.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
     p_lint = sub.add_parser("lint", help="Check broken links, orphans, unindexed pages, log headers, stubs, hot bloat, and raw integrity")
+    p_lint.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Lint Global Hub")
     p_lint.add_argument("--strict", action="store_true", help="Exit with code 1 on warnings as well as errors")
-    p_lint.add_argument("--fail-on-new-raw", action="store_true", help="Treat un-ingested raw/ files as warnings (instead of info)")
+    p_lint.add_argument("--fail-on-new-raw", action="store_true", help="Treat un-ingested raw/inbox files as warnings (instead of info)")
     p_lint.add_argument("--max-hot-lines", type=int, default=DEFAULT_MAX_HOT_LINES, help=f"Warn when hot.md exceeds N lines (0 = disable, default: {DEFAULT_MAX_HOT_LINES})")
+    p_lint.add_argument("--max-hot-chars", type=int, default=DEFAULT_MAX_HOT_CHARS, help=f"Warn when hot.md exceeds N chars (0 = disable, default: {DEFAULT_MAX_HOT_CHARS})")
     p_lint.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
-    p_raw = sub.add_parser("check-raw", help="Compare raw/ files against ingested manifest & sources/*.md")
+    p_raw = sub.add_parser("check-raw", help="Compare raw/inbox files against ingested manifest & sources/*.md")
+    p_raw.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Check Global Hub inbox/raw")
     p_raw.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_raw.add_argument("--strict", action="store_true", help="Exit with code 1 if any unsynced/modified/missing raw file exists")
 
-    p_mark = sub.add_parser("mark-ingested", help="Compute SHA256/MD5 for raw files and record them in .manifest.json (and index.md)")
-    p_mark.add_argument("raw_paths", nargs="+", help="One or more raw file paths (relative to project root or raw/)")
+    p_mark = sub.add_parser("mark-ingested", help="Optionally rename with done_suffix, compute SHA256/MD5, and record in .manifest.json (and index.md)")
+    p_mark.add_argument("raw_paths", nargs="+", help="One or more raw/inbox file paths (relative to root or raw_dir)")
+    p_mark.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Target Global Hub")
     p_mark.add_argument("--source", required=True, help="Compiled source page name (e.g. 2026-12-07_meeting)")
     p_mark.add_argument("--note", default="", help="Optional short note for the manifest entry")
     p_mark.add_argument("--date", default=None, help="Ingested date YYYY-MM-DD (default: today)")
-    p_mark.add_argument("--no-index-table", action="store_true", help="Only update wiki/.manifest.json without touching index.md")
+    p_mark.add_argument("--done-suffix", default=None, help="Rename file stem with suffix (e.g. '--done') before hashing; overrides .wiki.json done_suffix")
+    p_mark.add_argument("--no-rename", action="store_true", help="Skip renaming even when .wiki.json sets done_suffix")
+    p_mark.add_argument("--no-index-table", action="store_true", help="Only update .manifest.json without touching index.md")
 
-    p_log = sub.add_parser("log", help="Atomically prepend a timestamped operation entry to wiki/log.md")
-    p_log.add_argument("op", choices=["distill", "ingest", "query", "lint", "archive"], help="Operation type")
+    p_log = sub.add_parser("log", help="Atomically prepend a timestamped operation entry to log.md")
+    p_log.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Target Global Hub")
+    p_log.add_argument("op", choices=["distill", "ingest", "query", "lint", "archive", "promote", "init"], help="Operation type")
     p_log.add_argument("title", help="Concise one-line entry title")
     p_log.add_argument("--files", action="append", default=[], help="Affected wiki/code files (repeatable or comma-separated)")
     p_log.add_argument("--source", default="", help="Optional source reference")
@@ -1638,21 +2063,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--time", default=None, help="Explicit timestamp 'YYYY-MM-DD HH:MM' (default: now)")
 
     p_idx = sub.add_parser("build-index", help="Safely update index.md (preserves content outside AUTO-INDEX markers)")
+    p_idx.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Target Global Hub")
     p_idx.add_argument("--by", choices=["auto", "dir", "tag"], default="auto", help="Grouping strategy (default: auto)")
     p_idx.add_argument("--stdout", action="store_true", help="Print generated index block without writing")
     p_idx.add_argument("--force", action="store_true", help="Overwrite existing index.md even without markers")
 
-    p_search = sub.add_parser("search", help="Search pages with multi-term AND / regex, kind weighting, and line snippets")
+    p_search = sub.add_parser("search", help="Search pages with multi-term AND / regex, kind weighting, and optional Hub scope")
     p_search.add_argument("query", help="Search query (space-separated terms for AND, or regex with --regex)")
+    p_search.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Search Global Hub only")
+    p_search.add_argument("--with-hub", action="store_true", help="Search both current project wiki and Global Hub")
     p_search.add_argument("-r", "--regex", action="store_true", help="Treat query as a regular expression")
     p_search.add_argument("-s", "--case-sensitive", action="store_true", help="Case-sensitive match")
-    p_search.add_argument("--type", default=None, help="Filter by page kind (comma-separated: hot,topic,decision,entity,source,log)")
+    p_search.add_argument("--type", default=None, help="Filter by page kind (comma-separated: hot,topic,decision,entity,source,project,log)")
     p_search.add_argument("--exclude-log", action="store_true", help="Exclude log.md and archive/ from search results")
     p_search.add_argument("--include-archive", action="store_true", help="Also search archive/")
     p_search.add_argument("--max-snippets", type=int, default=5, help="Max matching lines shown per page (default: 5)")
     p_search.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_arch = sub.add_parser("archive", help="Archive old log.md entries by month (newest-first, deduplicated)")
+    p_arch.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Target Global Hub")
     p_arch.add_argument("--threshold", type=int, default=50, help="Trigger archiving when entries exceed N (default: 50)")
     p_arch.add_argument("--keep", type=int, default=15, help="Keep N most recent entries in log.md (default: 15)")
     p_arch.add_argument("--dry-run", action="store_true", help="Preview archiving without writing files")
@@ -1674,6 +2103,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     dispatch = {
         "brief": cmd_brief,
+        "today": cmd_today,
         "lint": cmd_lint,
         "check-raw": cmd_check_raw,
         "mark-ingested": cmd_mark_ingested,

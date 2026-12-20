@@ -526,5 +526,197 @@ class TestV21CommandsAndFixes(unittest.TestCase):
             self.assertEqual(data["raw_new_paths"], ["raw/pending.jpg"])
 
 
+class TestV30DualLayerAndCustomConfig(unittest.TestCase):
+    def _make_hub(self, hub_root: Path) -> None:
+        (hub_root / "00_inbox" / "meetings").mkdir(parents=True)
+        (hub_root / "01_brain" / "lab" / "sources").mkdir(parents=True)
+        (hub_root / "01_brain" / "rules").mkdir(parents=True)
+        (hub_root / "02_projects" / "alpha").mkdir(parents=True)
+        (hub_root / ".wiki.json").write_text(
+            json.dumps({
+                "wiki_dir": "01_brain",
+                "raw_dir": "00_inbox",
+                "done_suffix": "--done",
+                "projects_dir": "02_projects",
+                "hub_mode": True,
+            }),
+            encoding="utf-8",
+        )
+        (hub_root / "01_brain" / "purpose.md").write_text("# Hub Purpose\nShared cross-project layer.\n", encoding="utf-8")
+        (hub_root / "01_brain" / "hot.md").write_text("# Hub Hot\n\n## Top 3\n1. Finish alpha benchmark\n", encoding="utf-8")
+        (hub_root / "01_brain" / "index.md").write_text(
+            "# Hub Index\n\n<!-- AUTO-INDEX:START -->\n<!-- AUTO-INDEX:END -->\n\n"
+            "## Manifest\n\n<!-- MANIFEST:START -->\n<!-- MANIFEST:END -->\n",
+            encoding="utf-8",
+        )
+        (hub_root / "01_brain" / "rules" / "style.md").write_text(
+            "---\nsummary: Global style rules\n---\n# Style\nSHARED_RULE_TOKEN_XYZ\n",
+            encoding="utf-8",
+        )
+        (hub_root / "02_projects" / "alpha" / "project.md").write_text(
+            "---\nsummary: Alpha isolated card\n---\n# Alpha\nALPHA_ONLY_METRIC=0.91\n",
+            encoding="utf-8",
+        )
+
+    def test_custom_wiki_json_and_done_suffix_rename_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "hub"
+            self._make_hub(hub)
+            raw_note = hub / "00_inbox" / "meetings" / "sync.md"
+            raw_note.write_text("meeting notes v1", encoding="utf-8")
+
+            c0, out0, err0 = run_cli("--root", str(hub), "check-raw", "--json")
+            self.assertEqual(c0, 0, err0)
+            st0 = json.loads(out0)
+            self.assertEqual([x["path"] for x in st0["new"]], ["00_inbox/meetings/sync.md"])
+
+            # mark-ingested should rename first to sync--done.md and then hash
+            c1, out1, err1 = run_cli(
+                "--root", str(hub), "mark-ingested",
+                "00_inbox/meetings/sync.md",
+                "--source", "lab/sources/sync_summary",
+            )
+            self.assertEqual(c1, 0, err1)
+            self.assertIn("sync--done.md", out1)
+            self.assertFalse(raw_note.exists())
+            done_note = hub / "00_inbox" / "meetings" / "sync--done.md"
+            self.assertTrue(done_note.is_file())
+
+            # check-raw must report 1/1 synced and 0 missing
+            c2, out2, err2 = run_cli("--root", str(hub), "check-raw", "--strict", "--json")
+            self.assertEqual(c2, 0, err2)
+            st2 = json.loads(out2)
+            self.assertEqual(st2["synced"], 1)
+            self.assertEqual(st2["missing"], [])
+            self.assertEqual(st2["new"], [])
+
+            # --no-rename skips suffix
+            raw_keep = hub / "00_inbox" / "keep.txt"
+            raw_keep.write_text("stay", encoding="utf-8")
+            c3, _, err3 = run_cli(
+                "--root", str(hub), "mark-ingested", "00_inbox/keep.txt",
+                "--source", "lab/sources/keep", "--no-rename",
+            )
+            self.assertEqual(c3, 0, err3)
+            self.assertTrue(raw_keep.is_file())
+
+    def test_dual_layer_brief_search_today_and_promote_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "hub"
+            proj = Path(tmp) / "project"
+            self._make_hub(hub)
+            run_cli("--root", str(proj), "init", "--preset", "ml", "--lang", "en")
+            (proj / "wiki" / "hot.md").write_text("# Project Hot\nLOCAL_PROJ_TOKEN=42\n", encoding="utf-8")
+
+            old_env = os.environ.get("LLM_WIKI_HUB")
+            os.environ["LLM_WIKI_HUB"] = str(hub)
+            try:
+                # 1. brief --with-hub combines Global Hub + Project
+                c1, out1, err1 = run_cli("--root", str(proj), "brief", "--with-hub", "--json")
+                self.assertEqual(c1, 0, err1)
+                data1 = json.loads(out1)
+                self.assertIn("hub", data1)
+                self.assertIn("Finish alpha benchmark", data1["hub"]["hot"])
+                self.assertIn("LOCAL_PROJ_TOKEN=42", data1["hot"])
+
+                # 2. brief --hub --project alpha loads isolated project card
+                c2, out2, err2 = run_cli("brief", "--hub", "--project", "alpha", "--json")
+                self.assertEqual(c2, 0, err2)
+                data2 = json.loads(out2)
+                self.assertEqual(data2["project_card"]["id"], "alpha")
+                self.assertIn("ALPHA_ONLY_METRIC=0.91", data2["project_card"]["content"])
+
+                # 3. search --hub & search --with-hub
+                c3, out3, err3 = run_cli("search", "SHARED_RULE_TOKEN_XYZ", "--hub", "--json")
+                self.assertEqual(c3, 0, err3)
+                r3 = json.loads(out3)["results"]
+                self.assertEqual(len(r3), 1)
+                self.assertEqual(r3[0]["scope"], "hub")
+
+                c4, out4, err4 = run_cli("--root", str(proj), "search", "ALPHA_ONLY_METRIC", "--with-hub", "--json")
+                self.assertEqual(c4, 0, err4)
+                r4 = json.loads(out4)["results"]
+                self.assertEqual(len(r4), 1)
+                self.assertEqual(r4[0]["scope"], "hub")
+                self.assertEqual(r4[0]["kind"], "project")
+
+                # 4. today --hub & log promote --hub
+                c5, out5, err5 = run_cli("today", "--hub", "--json")
+                self.assertEqual(c5, 0, err5)
+                d5 = json.loads(out5)
+                self.assertTrue(d5["is_hub"])
+                self.assertIn("Finish alpha benchmark", d5["hot"])
+
+                c6, _, err6 = run_cli("log", "promote", "Promote alpha metric", "--hub", "--summary", "Moved to career ledger")
+                self.assertEqual(c6, 0, err6)
+                self.assertIn("promote | Promote alpha metric", (hub / "01_brain" / "log.md").read_text(encoding="utf-8"))
+            finally:
+                if old_env is None:
+                    os.environ.pop("LLM_WIKI_HUB", None)
+                else:
+                    os.environ["LLM_WIKI_HUB"] = old_env
+
+    def test_brief_compact_omits_index_and_purpose(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "hub"
+            proj = Path(tmp) / "project"
+            self._make_hub(hub)
+            run_cli("--root", str(proj), "init", "--preset", "ml", "--lang", "en")
+            (proj / "wiki" / "hot.md").write_text("# Project Hot\nHOT_SIGNAL_ONLY\n", encoding="utf-8")
+
+            old_env = os.environ.get("LLM_WIKI_HUB")
+            os.environ["LLM_WIKI_HUB"] = str(hub)
+            try:
+                # Text compact mode keeps hot.md and omits purpose.md & index.md
+                c1, out1, err1 = run_cli("--root", str(proj), "brief", "--with-hub", "--compact")
+                self.assertEqual(c1, 0, err1)
+                self.assertIn("HOT_SIGNAL_ONLY", out1)
+                self.assertIn("Finish alpha benchmark", out1)
+                self.assertNotIn("--- purpose.md ---", out1)
+                self.assertNotIn("--- index.md (navigation) ---", out1)
+                self.assertNotIn("--- [Hub] index.md (navigation) ---", out1)
+                self.assertIn("[compact mode:", out1)
+
+                # JSON compact mode omits purpose & index
+                c2, out2, err2 = run_cli("--root", str(proj), "brief", "--with-hub", "--compact", "--json")
+                self.assertEqual(c2, 0, err2)
+                d2 = json.loads(out2)
+                self.assertTrue(d2["compact"])
+                self.assertNotIn("purpose", d2)
+                self.assertNotIn("index", d2)
+                self.assertNotIn("index", d2["hub"])
+
+                # Default non-compact still includes index & purpose
+                c3, out3, err3 = run_cli("--root", str(proj), "brief", "--with-hub")
+                self.assertEqual(c3, 0, err3)
+                self.assertIn("--- index.md (navigation) ---", out3)
+                self.assertIn("--- purpose.md ---", out3)
+            finally:
+                if old_env is None:
+                    os.environ.pop("LLM_WIKI_HUB", None)
+                else:
+                    os.environ["LLM_WIKI_HUB"] = old_env
+
+    def test_lint_hot_chars_budget_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "project"
+            run_cli("--root", str(proj), "init", "--preset", "ml", "--lang", "en")
+            # Few lines (3 lines) but long characters (> 4500)
+            (proj / "wiki" / "hot.md").write_text("# Hot\n\n" + ("A" * 5000) + "\n", encoding="utf-8")
+
+            c1, out1, err1 = run_cli("--root", str(proj), "lint", "--strict", "--json")
+            self.assertEqual(c1, 1, err1)
+            d1 = json.loads(out1)
+            self.assertTrue(d1["hot_bloat"])
+            self.assertGreater(d1["hot_chars"], d1["max_hot_chars"])
+            self.assertLessEqual(d1["hot_lines"], d1["max_hot_lines"])
+
+            # Disabling char budget via --max-hot-chars 0 clears the warning
+            c2, out2, err2 = run_cli("--root", str(proj), "lint", "--strict", "--max-hot-chars", "0", "--json")
+            self.assertEqual(c2, 0, err2)
+            d2 = json.loads(out2)
+            self.assertFalse(d2["hot_bloat"])
+
+
 if __name__ == "__main__":
     unittest.main()
