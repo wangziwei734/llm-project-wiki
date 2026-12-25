@@ -90,8 +90,10 @@ python3 "$HELPER" today [--hub] [--json]
 python3 "$HELPER" check-raw [--hub] [--json] [--strict]
 python3 "$HELPER" mark-ingested <raw_path>... --source <page> [--hub] [--done-suffix --done] [--no-rename] [--no-index-table]
 
-# Search, logging, indexing, maintenance
-python3 "$HELPER" search "term1 term2" [--hub | --with-hub] [--type topic] [--exclude-log] [--include-archive] [-r] [-s] [--max-snippets 5] [--json]
+# Search, derived SQLite FTS5 index, cross-agent session radar, logging & maintenance
+python3 "$HELPER" index [--hub | --with-hub | --all-projects | --project <id>] [--rebuild] [--json]
+python3 "$HELPER" search "term1 term2" [--hub | --with-hub | --all-projects | --project <id>] [--include-sessions] [--fuzzy | --strict-and] [--type topic] [--exclude-log] [--include-archive] [-r] [-s] [--max-results 8] [--max-snippets 5] [--json]
+python3 "$HELPER" catchup [--hub] [--project <id>] [--days 14] [--max-items 5] [--max-chars 3500] [--json]
 python3 "$HELPER" log <distill|ingest|promote|query|lint|archive|init> "<title>" [--hub] --files "..." [--source "..."] --summary "..."
 python3 "$HELPER" build-index [--hub] [--by auto|dir|tag] [--stdout] [--force]
 python3 "$HELPER" lint [--hub] [--strict] [--fail-on-new-raw] [--max-hot-lines 150] [--max-hot-chars 4500] [--json]

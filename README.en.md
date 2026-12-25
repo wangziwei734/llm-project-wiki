@@ -1,17 +1,17 @@
-# LLM Project Wiki (v2.1)
+# LLM Project Wiki (v3.1)
 
 [中文](README.md) | English
 
-A **dual-engine, pure-Markdown project memory & knowledge compilation system** combining **dynamic code/experiment distillation** with **Andrej Karpathy's LLM Wiki (`raw/` read-only layer → incrementally compiled `wiki/`)**, so every AI tool and new chat session shares one verifiable source of truth.
+A **dual-layer pure-Markdown SSOT + derived SQLite FTS5 index memory engine** combining **dynamic code/experiment distillation**, **Andrej Karpathy's LLM Wiki (`raw/` read-only layer → compiled `wiki/`)**, and a **cross-project Global Hub (`~/.wiki-hub/`)**, with built-in cross-agent session catchup radar (Antigravity / Codex / Claude Code) and optional ultra-light lifecycle hooks.
 
 ![Demo](demo.gif)
 
-## 💡 Dual-Engine Architecture (v2.1)
+## 💡 Architecture (v3.1 Dual-Layer + Derived SQLite Index)
 
-1. **Engine A · Dynamic Code & Experiment Distillation**: `purpose.md` (mission anchor) + `hot.md` (exclusive SSOT for live metrics, active routes, and pitfalls) + `decisions/` + `log.md`, with silent write-through (`📝 Distilled → [[page]]`).
-2. **Engine B · Karpathy `raw/` Incremental Compilation**: Drop screenshots, meeting transcripts, annotated `.docx`, or PDFs into strictly read-only `raw/`. Use `check-raw` SHA256/MD5 delta tracking to compile them into linked `sources/`, `entities/`, and `topics/`, plus grounded `query` write-back.
-3. **Genuine Cold-Start Loading**: Because Agent IDEs lazy-load skills, `init --inject-rules auto` idempotently injects a compact cold-start pointer into project `AGENTS.md` / `CLAUDE.md` so every fresh session truly loads `purpose.md`, `hot.md`, and `index.md`.
-4. **Zero-Dependency Deterministic CLI**: Pure Python 3.9+ stdlib; auto-detects both `wiki/` (recommended) and `.ai_wiki/wiki/` (v1 legacy) by walking upward from cwd.
+1. **Markdown SSOT + Disposable Derived SQLite FTS5 Index**: All knowledge stays in plain Git-friendly Markdown (human-auditable, Obsidian-native). A disposable derived index (`~/.wiki-hub/.cache/wiki_index.db` or `<project>/.wiki_cache/wiki_index.db`, gitignored) provides sub-100ms incremental sync, SQLite FTS5 `trigram` + BM25 ranking, and CN/EN stopword-aware fuzzy fallback.
+2. **Dual-Layer Memory (Global Hub + Project Wiki)**: Global Hub (`~/.wiki-hub/`) stores cross-project rules, entity profiles, compute locks, playbooks, and career assets; per-project `wiki/` stays strictly isolated. `brief --hub --project <id>` dynamically links local `wiki/hot.md` and flags staleness drift.
+3. **Cross-Agent Session Catchup Radar (`catchup`) & Lifecycle Hook**: Read-only scan across Antigravity, Codex, and Claude Code session histories to surface sessions newer than each project's `hot.md`. Optional `scripts/wiki_hook.py` adds a 1-line `SessionStart` probe (0 tokens outside wiki repos), silent background `PostToolUse` re-indexing, and silent `Stop` pending-distill tracking.
+4. **Context-Guard First & Zero Dependencies**: Pure Python 3.9+ stdlib with L0/L1/L2 retrieval routing, `brief --compact`, `--max-results` caps, and `hot.md` line/character budgets.
 
 ## Directory Structure
 
@@ -42,8 +42,20 @@ HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
 # Initialize (presets: general / ml / research; lang: zh / en; layout: visible / hidden)
 python3 "$HELPER" init --preset ml --lang en --inject-rules auto
 
-# One-shot cold-start context pack (purpose + hot + compact index + raw sync summary)
-python3 "$HELPER" brief
+# One-shot cold-start brief (--compact saves ~50% tokens; --project links local hot.md & flags drift)
+python3 "$HELPER" brief --with-hub --compact
+python3 "$HELPER" brief --hub --compact --project <project_id>
+
+# Incrementally sync derived SQLite FTS5 (trigram) index across Hub + all linked project wikis
+python3 "$HELPER" index --all-projects
+
+# Derived SQLite FTS5 search with CN/EN fuzzy fallback, cross-project scope & optional session search
+python3 "$HELPER" search "ablation baseline" --all-projects --exclude-log --max-results 8
+python3 "$HELPER" search "ablation" --project <project_id> --include-sessions
+python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
+
+# Cross-agent session catchup radar (Antigravity / Codex / Claude Code sessions newer than hot.md)
+python3 "$HELPER" catchup --hub --days 14
 
 # Check raw/ for un-ingested, hash-modified, or missing source files (supports raw/.wikiignore, --json, --strict)
 python3 "$HELPER" check-raw
@@ -60,10 +72,6 @@ python3 "$HELPER" lint --strict
 
 # Safely refresh AUTO-INDEX block in index.md with auto-extracted summaries (preserves Manifest)
 python3 "$HELPER" build-index --by auto
-
-# Multi-term AND or regex search with page-kind ranking (--type / --exclude-log / --json)
-python3 "$HELPER" search "ablation baseline" --exclude-log
-python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
 
 # Archive old log.md entries by month (deduplicated, newest-first; supports --dry-run)
 python3 "$HELPER" archive --threshold 50 --keep 15

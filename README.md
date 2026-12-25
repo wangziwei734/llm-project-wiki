@@ -1,17 +1,17 @@
-# LLM Project Wiki (v2.1)
+# LLM Project Wiki (v3.1)
 
 [English](README.en.md) | 中文
 
-**双引擎、纯 Markdown 驱动的跨平台项目记忆与知识编译系统**——将「代码/实验动态蒸馏」与 **Andrej Karpathy LLM Wiki（`raw/` 只读层 → `wiki/` 增量编译）** 合二为一，让不同 AI 工具与新会话共享同一份可溯源的事实来源。
+**双层纯 Markdown 真源 + SQLite FTS5 派生索引的跨平台 Agent 记忆引擎**——将「代码/实验动态蒸馏」、**Andrej Karpathy LLM Wiki（`raw/` 只读层 → `wiki/` 增量编译）** 与 **Global Hub 全局大脑（`~/.wiki-hub/`）** 合为一体，原生支持 Antigravity、Codex、Claude Code 三端会话雷达与轻量生命周期 Hook。
 
 ![Demo](demo.gif)
 
-## 💡 核心架构（v2.1 双引擎）
+## 💡 核心架构（v3.1 双层记忆 + 派生索引）
 
-1. **引擎 A · 代码与实验动态蒸馏**：通过 `purpose.md`（目标锚点）+ `hot.md`（实时 SOTA/路线/避坑唯一事实源 SSOT）+ `decisions/` + `log.md`，在关键变更后静默写入并仅反馈 `📝 Distilled → [[page]]`。
-2. **引擎 B · Karpathy `raw/` 增量编译**：将微信截图、组会录音转文字、批注版 `.docx`、论文 PDF 放入严格只读的 `raw/`，通过 `check-raw` 哈希去重增量编译为互联的 `sources/`、`entities/`、`topics/`，并支持 `query` 问答反哺。
-3. **真正的冷启动生效**：Skill 在多数 Agent IDE 中是延迟加载的。`init --inject-rules auto` 会向项目根 `AGENTS.md` / `CLAUDE.md` 幂等注入冷启动引导块，确保每次开新会话都真正先读 `purpose.md`、`hot.md` 与 `index.md`。
-4. **确定性维护工具（纯 Python 标准库，零依赖）**：支持自动向上探测 `wiki/`（默认显式目录）与 `.ai_wiki/wiki/`（兼容旧项目）。
+1. **Markdown 唯一真源（SSOT）+ 可重建 SQLite FTS5 派生索引**：所有知识仍以纯 Markdown + Git 维护（可读、可 diff、兼容 Obsidian）；在此之上自动维护 `~/.wiki-hub/.cache/wiki_index.db`（或 `<project>/.wiki_cache/wiki_index.db`，`trigram` 分词 + BM25 + 中文疑问停用词软匹配兜底，毫秒级增量刷新，删除后 <100 ms 自动重建，不入 Git）。
+2. **双层架构（Global Hub + Project Wiki）**：Global Hub（`~/.wiki-hub/`）沉淀跨项目共性规则、人物档案、算力锁、方法卡与求职资产；各项目 `wiki/` 保持严格隔离；`brief --hub --project <id>` 自动联动读取项目本地 `wiki/hot.md` 并提示双源时间漂移。
+3. **三端未沉淀会话雷达（`catchup`）与轻量 Hook**：只读扫描 Antigravity / Codex / Claude Code 本地会话库，自动找出上次 `hot.md` 更新之后新产生但尚未 `distill` 的会话；配套可选轻量 3-Hook（`scripts/wiki_hook.py`）：`SessionStart` 1 行探针（≤60 tok，无 wiki 目录 0 开销）、`PostToolUse` 写后静默刷新索引、`Stop` 静默记录待沉淀线索。
+4. **严格上下文保护（L0/L1/L2）+ 零外部依赖**：纯 Python 3.9+ 标准库运行；`brief --compact`、`--max-results 8` 与 `hot.md` 行数/字符数硬预算防上下文膨胀。
 
 ## 目录结构
 
@@ -42,8 +42,20 @@ HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
 # 初始化（支持 general / ml / research 预设、zh / en 模板、显式/隐藏布局、冷启动规则注入）
 python3 "$HELPER" init --preset ml --lang zh --inject-rules auto
 
-# 一键冷启动摘要包（单次输出 purpose + hot + 精简 index + raw 同步概况，支持 --max-chars / --json）
-python3 "$HELPER" brief
+# 一键冷启动摘要包（推荐 --compact 省 ~50% 上下文；--with-hub 联动全局大脑；--project 动态联动并检测双源漂移）
+python3 "$HELPER" brief --with-hub --compact
+python3 "$HELPER" brief --hub --compact --project <project_id>
+
+# 增量构建/同步 SQLite FTS5 (trigram) 派生索引（支持跨所有已注册项目）
+python3 "$HELPER" index --all-projects
+
+# 跨项目 SQLite FTS5 搜索（支持中文停用词剥离软匹配、--include-sessions 穿透三端近期会话、--max-results 控上下文）
+python3 "$HELPER" search "引言 怎么写" --all-projects --exclude-log --max-results 8
+python3 "$HELPER" search "消融" --project <project_id> --include-sessions
+python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
+
+# 三端未沉淀会话雷达（对比 Antigravity / Codex / Claude Code 会话与各项目 hot.md 更新时间）
+python3 "$HELPER" catchup --hub --days 14
 
 # 扫描 raw/ 未摄入、哈希变动或缺失的原始文件（支持 raw/.wikiignore、--json、--strict）
 python3 "$HELPER" check-raw
@@ -59,10 +71,6 @@ python3 "$HELPER" lint --strict
 
 # 安全更新 index.md（仅刷新 AUTO-INDEX 标记内区域，自动提取摘要，保护手写说明与 Manifest）
 python3 "$HELPER" build-index --by auto
-
-# 多词 AND / 正则搜索（按页面密度加权排序，支持 --type / --exclude-log / --json）
-python3 "$HELPER" search "YOLO11n 消融" --exclude-log
-python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
 
 # 归档旧日志（按月分档、去重并保持倒序，支持 --dry-run / --threshold / --keep）
 python3 "$HELPER" archive --threshold 50 --keep 15

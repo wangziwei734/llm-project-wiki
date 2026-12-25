@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
@@ -716,6 +717,221 @@ class TestV30DualLayerAndCustomConfig(unittest.TestCase):
             self.assertEqual(c2, 0, err2)
             d2 = json.loads(out2)
             self.assertFalse(d2["hot_bloat"])
+
+
+class TestV31DerivedSqliteAndSessionRadar(unittest.TestCase):
+    def _make_linked_hub_and_projects(self, tmp_path: Path):
+        hub = tmp_path / "hub"
+        p_alpha = tmp_path / "proj_alpha"
+        p_beta = tmp_path / "proj_beta"
+        (hub / "00_inbox").mkdir(parents=True)
+        (hub / "01_brain" / "rules").mkdir(parents=True)
+        (hub / "02_projects" / "alpha").mkdir(parents=True)
+        (hub / "02_projects" / "beta").mkdir(parents=True)
+        (hub / ".wiki.json").write_text(
+            json.dumps({
+                "wiki_dir": "01_brain",
+                "raw_dir": "00_inbox",
+                "done_suffix": "--done",
+                "projects_dir": "02_projects",
+                "hub_mode": True,
+            }),
+            encoding="utf-8",
+        )
+        (hub / "01_brain" / "hot.md").write_text("# Hub Hot\n\n本周 Top 3：推进论文。\n", encoding="utf-8")
+        (hub / "01_brain" / "rules" / "writing.md").write_text(
+            "---\nsummary: 论文引言逻辑链与写作规范\ntags: [写作, 引言]\n---\n"
+            "# 写作红线\n\n引言必须按痛点-局限-方法三段式展开，避免防御性表达。\n",
+            encoding="utf-8",
+        )
+        run_cli("--root", str(p_alpha), "init", "--preset", "ml", "--lang", "zh")
+        run_cli("--root", str(p_beta), "init", "--preset", "ml", "--lang", "zh")
+        (p_alpha / "wiki" / "hot.md").write_text("# Alpha Hot\n\nLOCAL_ALPHA_METRIC=0.8812\n", encoding="utf-8")
+        (p_alpha / "wiki" / "topics" / "ablation.md").write_text(
+            "# 消融实验\n\nFAFD-Net 模块消融提升了小目标召回率。\n", encoding="utf-8"
+        )
+        (p_beta / "wiki" / "hot.md").write_text("# Beta Hot\n\nLOCAL_BETA_METRIC=0.9531\n", encoding="utf-8")
+
+        (hub / "02_projects" / "alpha" / "project.md").write_text(
+            f"---\nproject_id: alpha\nsource_path: {p_alpha}\nsummary: Alpha 课题\n---\n# Alpha Card\n",
+            encoding="utf-8",
+        )
+        (hub / "02_projects" / "beta" / "project.md").write_text(
+            f"---\nproject_id: beta\nsource_path: {p_beta}\nsummary: Beta 课题\n---\n# Beta Card\n",
+            encoding="utf-8",
+        )
+        return hub, p_alpha, p_beta
+
+    def test_sqlite_fts5_index_and_incremental_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, p_alpha, _ = self._make_linked_hub_and_projects(Path(tmp))
+            old_env = os.environ.get("LLM_WIKI_HUB")
+            os.environ["LLM_WIKI_HUB"] = str(hub)
+            try:
+                c1, out1, err1 = run_cli("index", "--all-projects", "--rebuild", "--json")
+                self.assertEqual(c1, 0, err1)
+                d1 = json.loads(out1)
+                self.assertGreater(d1["upserted"], 0)
+                self.assertIn("hub", d1["scopes"])
+                self.assertIn("proj:alpha", d1["scopes"])
+                self.assertIn("proj:beta", d1["scopes"])
+                self.assertTrue(Path(d1["db_path"]).is_file())
+
+                # No changes -> 0 upserted, 0 deleted
+                c2, out2, err2 = run_cli("index", "--all-projects", "--json")
+                self.assertEqual(c2, 0, err2)
+                d2 = json.loads(out2)
+                self.assertEqual(d2["upserted"], 0)
+                self.assertEqual(d2["deleted"], 0)
+
+                # Add a new page -> 1 upserted
+                new_page = p_alpha / "wiki" / "topics" / "fresh.md"
+                new_page.write_text("# Fresh\n\nUNIQUE_DELTA_TOKEN_9981\n", encoding="utf-8")
+                c3, out3, err3 = run_cli("index", "--all-projects", "--json")
+                self.assertEqual(c3, 0, err3)
+                self.assertEqual(json.loads(out3)["upserted"], 1)
+
+                # Delete page -> 1 deleted
+                new_page.unlink()
+                c4, out4, err4 = run_cli("index", "--all-projects", "--json")
+                self.assertEqual(c4, 0, err4)
+                self.assertEqual(json.loads(out4)["deleted"], 1)
+            finally:
+                if old_env is None:
+                    os.environ.pop("LLM_WIKI_HUB", None)
+                else:
+                    os.environ["LLM_WIKI_HUB"] = old_env
+
+    def test_search_chinese_fuzzy_fallback_and_cross_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, _, _ = self._make_linked_hub_and_projects(Path(tmp))
+            old_env = os.environ.get("LLM_WIKI_HUB")
+            os.environ["LLM_WIKI_HUB"] = str(hub)
+            try:
+                # Chinese query with question stopword "怎么写" triggers fuzzy fallback instead of 0 hits
+                c1, out1, err1 = run_cli("search", "引言 怎么写", "--hub", "--json")
+                self.assertEqual(c1, 0, err1)
+                d1 = json.loads(out1)
+                self.assertEqual(d1["engine"], "sqlite-fts5")
+                self.assertTrue(d1["fuzzy_fallback"])
+                self.assertIn("rules/writing", [r["page"] for r in d1["results"]])
+
+                # Strict AND disables fuzzy fallback
+                c2, out2, err2 = run_cli("search", "引言 怎么写", "--hub", "--strict-and", "--json")
+                self.assertEqual(c2, 0, err2)
+                self.assertEqual(json.loads(out2)["count"], 0)
+
+                # --all-projects searches across Hub + alpha + beta
+                c3, out3, err3 = run_cli("search", "LOCAL_BETA_METRIC", "--all-projects", "--json")
+                self.assertEqual(c3, 0, err3)
+                d3 = json.loads(out3)
+                self.assertEqual(d3["count"], 1)
+                self.assertEqual(d3["results"][0]["scope"], "proj:beta")
+
+                # --project alpha isolates away beta
+                c4, out4, err4 = run_cli("search", "LOCAL_BETA_METRIC", "--project", "alpha", "--json")
+                self.assertEqual(c4, 0, err4)
+                self.assertEqual(json.loads(out4)["count"], 0)
+            finally:
+                if old_env is None:
+                    os.environ.pop("LLM_WIKI_HUB", None)
+                else:
+                    os.environ["LLM_WIKI_HUB"] = old_env
+
+    def test_catchup_radar_and_brief_linked_hot_drift(self) -> None:
+        import sqlite3
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub, p_alpha, p_beta = self._make_linked_hub_and_projects(tmp_path)
+
+            # Set alpha hot.md mtime to 2 days ago to simulate stale hot.md vs fresh card & sessions
+            now_ts = time.time()
+            old_ts = now_ts - 48 * 3600
+            os.utime(p_alpha / "wiki" / "hot.md", (old_ts, old_ts))
+
+            # Build mock Antigravity and Codex sqlite DBs + Claude jsonl
+            agy_db = tmp_path / "agy.db"
+            conn = sqlite3.connect(str(agy_db))
+            conn.execute(
+                """CREATE TABLE conversation_summaries (
+                    conversation_id TEXT, title TEXT, preview TEXT, workspace_uris TEXT,
+                    step_count INTEGER, last_modified_time TEXT, parent_conversation_id TEXT
+                )"""
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "cid-1",
+                    "Alpha 第三轮消融分析",
+                    "FAFD-Net 新消融结果",
+                    json.dumps([p_alpha.as_uri()]),
+                    42,
+                    datetime.fromtimestamp(now_ts - 600).isoformat(),
+                    "",
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            codex_db = tmp_path / "codex.db"
+            conn = sqlite3.connect(str(codex_db))
+            conn.execute(
+                """CREATE TABLE threads (
+                    id TEXT, cwd TEXT, title TEXT, first_user_message TEXT,
+                    updated_at INTEGER, tokens_used INTEGER, attached_thread_parent_id TEXT
+                )"""
+            )
+            conn.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("tid-1", str(p_alpha), "修复 Alpha loss bug", "检查 loss 梯度", int(now_ts - 300), 125000, ""),
+            )
+            conn.commit()
+            conn.close()
+
+            claude_dir = tmp_path / "claude_proj"
+            claude_dir.mkdir()
+            (claude_dir / "sess1.jsonl").write_text(
+                json.dumps({"cwd": str(p_alpha), "type": "user", "message": {"content": "审阅 Alpha 论文引言"}}) + "\n",
+                encoding="utf-8",
+            )
+
+            env_patch = {
+                "LLM_WIKI_HUB": str(hub),
+                "LLM_WIKI_AGY_DB": str(agy_db),
+                "LLM_WIKI_CODEX_DB": str(codex_db),
+                "LLM_WIKI_CLAUDE_DIR": str(claude_dir),
+            }
+            old_vals = {k: os.environ.get(k) for k in env_patch}
+            os.environ.update(env_patch)
+            try:
+                c1, out1, err1 = run_cli("catchup", "--hub", "--json")
+                self.assertEqual(c1, 0, err1)
+                d1 = json.loads(out1)
+                by_id = {p["project_id"]: p for p in d1["projects"]}
+                self.assertEqual(by_id["alpha"]["pending_sessions_count"], 3)
+                self.assertGreaterEqual(by_id["alpha"]["drift_hours"], 40.0)
+                self.assertEqual(by_id["beta"]["pending_sessions_count"], 0)
+
+                # search --include-sessions finds mock session
+                c2, out2, err2 = run_cli("search", "Alpha 消融", "--hub", "--include-sessions", "--json")
+                self.assertEqual(c2, 0, err2)
+                d2 = json.loads(out2)
+                self.assertTrue(any("Alpha" in s["title"] for s in d2.get("sessions", [])))
+
+                # brief --hub --project alpha attaches linked local hot.md and drift notice
+                c3, out3, err3 = run_cli("brief", "--hub", "--project", "alpha", "--compact", "--json")
+                self.assertEqual(c3, 0, err3)
+                d3 = json.loads(out3)
+                self.assertIn("LOCAL_ALPHA_METRIC=0.8812", d3["project_card"]["linked_hot"])
+                self.assertIn("drift notice", d3["project_card"]["drift_notice"])
+            finally:
+                for k, v in old_vals.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

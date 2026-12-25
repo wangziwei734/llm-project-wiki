@@ -46,10 +46,13 @@ Never dump raw transcripts or multiple wiki pages blindly into the main conversa
 ```bash
 HELPER="<this-skill-dir>/scripts/wiki_helper.py"
 
-python3 "$HELPER" brief --with-hub --compact             # Lightweight cold-start (meta + hot.md only)
-python3 "$HELPER" search "term1 term2" --with-hub --exclude-log
-python3 "$HELPER" today --hub                            # Weekly Top 3 + compute locks + pending inbox
-python3 "$HELPER" lint --strict                          # Check links, orphans, hot.md lines/chars, raw sync
+python3 "$HELPER" brief --with-hub --compact                             # Lightweight cold-start (meta + hot.md only)
+python3 "$HELPER" search "term1 term2" --all-projects --exclude-log --max-results 8  # SQLite FTS5 trigram + CN fuzzy fallback
+python3 "$HELPER" search "term" --all-projects --include-sessions        # Wiki SSOT + recent AGY/Codex/Claude sessions
+python3 "$HELPER" catchup --hub --days 14                                # Radar: agent sessions newer than project hot.md
+python3 "$HELPER" index --all-projects                                   # Incrementally sync derived SQLite FTS5 cache
+python3 "$HELPER" today --hub                                            # Weekly Top 3 + compute locks + pending inbox
+python3 "$HELPER" lint --strict                                          # Check links, orphans, hot.md lines/chars, raw sync
 python3 "$HELPER" log <distill|ingest|promote|query|lint> "<title>" --files "..." --summary "..."
 ```
 

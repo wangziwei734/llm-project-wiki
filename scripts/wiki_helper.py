@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LLM Project Wiki CLI Helper (v3.0).
+"""LLM Project Wiki CLI Helper (v3.1).
 
 Zero-dependency standard-library utility supporting dual-layer memory:
 - Project Wiki layouts:
@@ -7,7 +7,9 @@ Zero-dependency standard-library utility supporting dual-layer memory:
   - Explicit Karpathy-style layout: `<project>/wiki/` + `<project>/raw/`
   - Legacy hidden layout:           `<project>/.ai_wiki/wiki/`
 - Global Hub (`LLM_WIKI_HUB` > `~/.config/llm-wiki/config.json` > `~/.wiki-hub`)
-  with cross-layer `brief --with-hub`, `search --hub/--with-hub`, and `today`.
+  with cross-layer `brief --with-hub`, `search --hub/--with-hub/--all-projects`,
+  `index` (derived SQLite FTS5 trigram index), `catchup` (cross-agent session radar),
+  and `today`.
 """
 
 from __future__ import annotations
@@ -18,10 +20,13 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
+import time
+import urllib.parse
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -1240,57 +1245,889 @@ def _search_single_wiki(
     return results
 
 
-def cmd_search(args: argparse.Namespace) -> int:
+_INDEX_SCHEMA_VERSION = "1"
+_QUERY_STOPWORDS = {
+    "怎么", "怎么写", "如何", "什么", "哪些", "哪里", "为什么", "一下", "可以", "请问",
+    "关于", "这个", "那个", "有没有", "需要", "应该", "的", "了", "吗", "呢", "啊", "吧",
+    "how", "what", "why", "when", "where", "which", "the", "and", "for", "with", "from", "about",
+}
+
+
+def _discover_registered_projects(hub_paths: Optional[WikiPaths]) -> List[dict]:
+    """Discover local project wikis linked via Hub 02_projects/*/project.md frontmatter source_path."""
+    if not hub_paths or not hub_paths.projects_dir or not hub_paths.projects_dir.is_dir():
+        return []
+    discovered: List[dict] = []
+    seen_roots: Set[Path] = set()
+    hub_wiki_resolved = hub_paths.wiki_dir.resolve()
+
+    for pc in sorted(hub_paths.projects_dir.glob("*/project.md")):
+        project_id = pc.parent.name
+        try:
+            content = pc.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        fm = parse_frontmatter(content)
+        raw_src = str(fm.get("source_path", "") or fm.get("path", "")).strip()
+        src_path: Optional[Path] = None
+        proj_paths: Optional[WikiPaths] = None
+        if raw_src:
+            cand = Path(raw_src).expanduser()
+            if cand.is_dir():
+                src_path = cand.resolve()
+                if src_path not in seen_roots:
+                    resolved = resolve_wiki_paths(str(src_path), exit_on_error=False)
+                    if resolved and resolved.wiki_dir.resolve() != hub_wiki_resolved:
+                        proj_paths = resolved
+                        seen_roots.add(src_path)
+        discovered.append({
+            "project_id": str(fm.get("project_id", "") or project_id).strip() or project_id,
+            "card_path": pc,
+            "card_mtime": pc.stat().st_mtime if pc.is_file() else 0.0,
+            "source_path": src_path,
+            "wiki_paths": proj_paths,
+            "frontmatter": fm,
+        })
+    return discovered
+
+
+def _resolve_index_db_path(primary_paths: WikiPaths, use_hub_cache: bool = False) -> Path:
+    """Return derived SQLite index path (always gitignored/cache, never inside wiki/)."""
+    if use_hub_cache or primary_paths.is_hub:
+        hub = resolve_hub_paths() if not primary_paths.is_hub else primary_paths
+        base = hub.project_root if hub else primary_paths.project_root
+        cache_dir = base / ".cache"
+    else:
+        cache_dir = primary_paths.project_root / ".wiki_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir / "wiki_index.db"
+
+
+def _init_index_db(conn: sqlite3.Connection) -> str:
+    """Initialize derived SQLite schema and return active FTS5 tokenizer ('trigram' or 'unicode61')."""
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    ver_row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+    tok_row = conn.execute("SELECT value FROM meta WHERE key='fts_tokenizer'").fetchone()
+
+    if ver_row and ver_row[0] == _INDEX_SCHEMA_VERSION and tok_row:
+        return tok_row[0]
+
+    conn.execute("DROP TABLE IF EXISTS pages")
+    conn.execute("DROP TABLE IF EXISTS pages_fts")
+    conn.execute(
+        """
+        CREATE TABLE pages (
+            page_id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            rel_key TEXT NOT NULL,
+            abs_path TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            tags TEXT NOT NULL,
+            aliases TEXT NOT NULL,
+            updated TEXT NOT NULL,
+            mtime REAL NOT NULL,
+            size INTEGER NOT NULL,
+            is_archive INTEGER NOT NULL DEFAULT 0,
+            content TEXT NOT NULL
+        )
+        """
+    )
+    tokenizer = "trigram"
+    try:
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE pages_fts USING fts5(
+                page_id UNINDEXED,
+                title,
+                summary,
+                tags,
+                aliases,
+                content,
+                tokenize='trigram'
+            )
+            """
+        )
+    except sqlite3.OperationalError:
+        tokenizer = "unicode61"
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE pages_fts USING fts5(
+                page_id UNINDEXED,
+                title,
+                summary,
+                tags,
+                aliases,
+                content,
+                tokenize='unicode61'
+            )
+            """
+        )
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", (_INDEX_SCHEMA_VERSION,))
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('fts_tokenizer', ?)", (tokenizer,))
+    conn.commit()
+    return tokenizer
+
+
+def _collect_index_records(targets: Sequence[Tuple[str, str, WikiPaths]], include_archive: bool = True) -> Dict[str, dict]:
+    """Scan target wiki scopes into normalized page records keyed by stable page_id."""
+    records: Dict[str, dict] = {}
+    for scope, project_id, wpaths in targets:
+        files = scan_wiki_files(wpaths.wiki_dir, include_archive=include_archive)
+        for rel_key, data in files.items():
+            p: Path = data["path"]
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            page_id = f"{scope}::{rel_key}"
+            kind = _page_kind(data)
+            fm = data.get("fm", {}) or {}
+            summary = data.get("summary") or extract_summary(fm, data["body"], data["title"])
+            updated = str(fm.get("updated", "") or "")
+            is_arch = 1 if (data.get("category", "").lower() == "archive" or kind == "archive") else 0
+            records[page_id] = {
+                "page_id": page_id,
+                "scope": scope,
+                "project_id": project_id,
+                "rel_key": rel_key,
+                "abs_path": str(p.resolve()),
+                "kind": kind,
+                "title": data["title"],
+                "summary": summary,
+                "tags": " ".join(data["tags"]),
+                "aliases": " ".join(data["aliases"]),
+                "updated": updated,
+                "mtime": st.st_mtime,
+                "size": st.st_size,
+                "is_archive": is_arch,
+                "content": data["content"],
+            }
+        # Include hub project cards
+        if wpaths.projects_dir and wpaths.projects_dir.is_dir():
+            for pc in sorted(wpaths.projects_dir.glob("*/project.md")):
+                try:
+                    st = pc.stat()
+                    content = pc.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                rel_key = pc.relative_to(wpaths.project_root).as_posix()[:-3]
+                page_id = f"{scope}::{rel_key}"
+                fm = parse_frontmatter(content)
+                body = get_body_without_frontmatter(content)
+                h1 = re.search(r"^#\s+(.+)$", body, re.MULTILINE)
+                title = h1.group(1).strip() if h1 else pc.parent.name
+                records[page_id] = {
+                    "page_id": page_id,
+                    "scope": scope,
+                    "project_id": pc.parent.name,
+                    "rel_key": rel_key,
+                    "abs_path": str(pc.resolve()),
+                    "kind": "project",
+                    "title": title,
+                    "summary": extract_summary(fm, body, title),
+                    "tags": " ".join(_as_list(fm.get("tags"))),
+                    "aliases": " ".join(_as_list(fm.get("aliases"))),
+                    "updated": str(fm.get("updated", "") or ""),
+                    "mtime": st.st_mtime,
+                    "size": st.st_size,
+                    "is_archive": 0,
+                    "content": content,
+                }
+    return records
+
+
+def _sync_index_db(
+    db_path: Path,
+    targets: Sequence[Tuple[str, str, WikiPaths]],
+    rebuild: bool = False,
+) -> dict:
+    """Incrementally sync Markdown source files into derived SQLite FTS5 index."""
+    t0 = time.perf_counter()
+    if rebuild and db_path.is_file():
+        try:
+            db_path.unlink()
+        except OSError:
+            pass
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        tokenizer = _init_index_db(conn)
+        scopes = {s for s, _, _ in targets}
+        existing: Dict[str, Tuple[float, int]] = {}
+        if scopes:
+            placeholders = ",".join("?" for _ in scopes)
+            for pid, mt, sz in conn.execute(
+                f"SELECT page_id, mtime, size FROM pages WHERE scope IN ({placeholders})",
+                tuple(scopes),
+            ).fetchall():
+                existing[pid] = (mt, sz)
+
+        records = _collect_index_records(targets, include_archive=True)
+        to_delete = [pid for pid in existing if pid not in records]
+        to_upsert = [
+            rec for pid, rec in records.items()
+            if pid not in existing or abs(existing[pid][0] - rec["mtime"]) > 1e-6 or existing[pid][1] != rec["size"]
+        ]
+
+        if to_delete:
+            conn.executemany("DELETE FROM pages WHERE page_id = ?", [(pid,) for pid in to_delete])
+            conn.executemany("DELETE FROM pages_fts WHERE page_id = ?", [(pid,) for pid in to_delete])
+
+        if to_upsert:
+            conn.executemany("DELETE FROM pages_fts WHERE page_id = ?", [(r["page_id"],) for r in to_upsert])
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO pages(
+                    page_id, scope, project_id, rel_key, abs_path, kind,
+                    title, summary, tags, aliases, updated, mtime, size, is_archive, content
+                ) VALUES (
+                    :page_id, :scope, :project_id, :rel_key, :abs_path, :kind,
+                    :title, :summary, :tags, :aliases, :updated, :mtime, :size, :is_archive, :content
+                )
+                """,
+                to_upsert,
+            )
+            conn.executemany(
+                """
+                INSERT INTO pages_fts(page_id, title, summary, tags, aliases, content)
+                VALUES (:page_id, :title, :summary, :tags, :aliases, :content)
+                """,
+                to_upsert,
+            )
+
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_synced', ?)",
+            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),),
+        )
+        conn.commit()
+        total_rows = conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
+    finally:
+        conn.close()
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+    return {
+        "db_path": str(db_path),
+        "tokenizer": tokenizer,
+        "scopes": sorted(scopes),
+        "scanned": len(records),
+        "upserted": len(to_upsert),
+        "deleted": len(to_delete),
+        "total_indexed": total_rows,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def _extract_fuzzy_terms(query: str) -> List[str]:
+    """Normalize query into meaningful search tokens for fuzzy fallback (CN/EN friendly)."""
+    raw = [t.strip() for t in re.split(r"[\s,，。、；;：:？?！!（）()\[\]【】/]+", query) if t.strip()]
+    terms: List[str] = []
+    for tok in raw:
+        low = tok.lower()
+        if low in _QUERY_STOPWORDS:
+            continue
+        # Strip trailing/leading Chinese question particles (e.g. "怎么写" inside "引言怎么写")
+        cleaned = re.sub(r"(怎么写|怎么做|怎么|如何|什么|哪些|一下|吗|呢|的)$", "", tok)
+        cleaned = re.sub(r"^(怎么|如何|关于|请问)", "", cleaned)
+        cand = cleaned.strip() if len(cleaned.strip()) >= 2 else tok
+        if cand.lower() not in _QUERY_STOPWORDS and cand not in terms:
+            terms.append(cand)
+    return terms or [t for t in query.split() if t]
+
+
+def _fts_quote(term: str) -> str:
+    return '"' + term.replace('"', '""') + '"'
+
+
+def _query_index_db(
+    db_path: Path,
+    scopes: Sequence[str],
+    query: str,
+    allowed_types: Optional[Set[str]],
+    exclude_log: bool,
+    include_archive: bool,
+    strict_and: bool = False,
+    fuzzy: bool = False,
+) -> Tuple[List[Tuple[float, str, str, str, List[Tuple[int, str]]]], bool]:
+    """Query derived SQLite FTS5 index. Returns (results, used_fuzzy_fallback)."""
+    if not scopes:
+        return [], False
+    conn = sqlite3.connect(str(db_path))
+    try:
+        tok_row = conn.execute("SELECT value FROM meta WHERE key='fts_tokenizer'").fetchone()
+        tokenizer = tok_row[0] if tok_row else "unicode61"
+
+        def _run_pass(terms: List[str], require_all: bool) -> List[Tuple[float, str, str, str, List[Tuple[int, str]]]]:
+            if not terms:
+                return []
+            scope_ph = ",".join("?" for _ in scopes)
+            where_parts = [f"p.scope IN ({scope_ph})"]
+            params: List[object] = list(scopes)
+
+            if not include_archive:
+                where_parts.append("p.is_archive = 0")
+            if exclude_log:
+                where_parts.append("p.kind NOT IN ('log', 'archive')")
+            if allowed_types:
+                t_ph = ",".join("?" for _ in allowed_types)
+                where_parts.append(f"p.kind IN ({t_ph})")
+                params.extend(sorted(allowed_types))
+
+            fts_terms = [t for t in terms if len(t) >= 3] if tokenizer == "trigram" else [
+                t for t in terms if re.match(r"^[A-Za-z0-9_-]{2,}$", t)
+            ]
+            use_fts = bool(fts_terms) and (require_all or len(fts_terms) == len(terms))
+
+            bm25_map: Dict[str, float] = {}
+            candidate_ids: Optional[Set[str]] = None
+            if use_fts:
+                join_op = " AND " if require_all else " OR "
+                match_expr = join_op.join(_fts_quote(t) for t in fts_terms)
+                try:
+                    fts_rows = conn.execute(
+                        "SELECT page_id, bm25(pages_fts, 0.0, 5.0, 3.0, 4.0, 3.0, 1.0) "
+                        "FROM pages_fts WHERE pages_fts MATCH ?",
+                        (match_expr,),
+                    ).fetchall()
+                    candidate_ids = set()
+                    for pid, score in fts_rows:
+                        candidate_ids.add(pid)
+                        # bm25 in SQLite is more negative for better matches
+                        bm25_map[pid] = max(0.0, min(25.0, -float(score) * 2.0))
+                except sqlite3.OperationalError:
+                    candidate_ids = None
+
+            if candidate_ids is not None:
+                if not candidate_ids:
+                    return []
+                id_ph = ",".join("?" for _ in candidate_ids)
+                where_parts.append(f"p.page_id IN ({id_ph})")
+                params.extend(sorted(candidate_ids))
+
+            rows = conn.execute(
+                f"SELECT p.page_id, p.scope, p.rel_key, p.kind, p.title, p.tags, p.aliases, p.content "
+                f"FROM pages p WHERE {' AND '.join(where_parts)}",
+                params,
+            ).fetchall()
+
+            pats = [re.compile(re.escape(t), re.IGNORECASE) for t in terms]
+            out: List[Tuple[float, str, str, str, List[Tuple[int, str]]]] = []
+            for pid, scope, rel_key, kind, title, tags, aliases, content in rows:
+                haystack = f"{rel_key}\n{title}\n{tags}\n{aliases}\n{content}"
+                matched_count = sum(1 for pat in pats if pat.search(haystack))
+                if require_all and matched_count < len(pats):
+                    continue
+                if not require_all and matched_count == 0:
+                    continue
+
+                line_hits: List[Tuple[int, str]] = []
+                for idx, line in enumerate(content.splitlines(), 1):
+                    if any(pat.search(line) for pat in pats):
+                        snippet = line.strip()
+                        if len(snippet) > 120:
+                            snippet = snippet[:117] + "..."
+                        line_hits.append((idx, snippet))
+
+                coverage_bonus = (matched_count / len(pats)) * 30.0 if not require_all else 0.0
+                bm25_bonus = bm25_map.get(pid, 0.0)
+                score = round(min(len(line_hits), 15) + _KIND_WEIGHT.get(kind, 8) + coverage_bonus + bm25_bonus, 2)
+                meta_text = f"{rel_key} {title} {tags} {aliases}"
+                if any(pat.search(meta_text) for pat in pats):
+                    score += 10.0
+                out.append((score, scope, rel_key, kind, line_hits))
+            return out
+
+        raw_terms = [t for t in query.split() if t]
+        if not fuzzy:
+            exact = _run_pass(raw_terms, require_all=True)
+            if exact or strict_and:
+                return exact, False
+
+        fuzzy_terms = _extract_fuzzy_terms(query)
+        soft = _run_pass(fuzzy_terms, require_all=False)
+        return soft, True
+    finally:
+        conn.close()
+
+
+# ── Cross-Agent Session Radar (Read-Only: Antigravity / Codex / Claude Code) ─
+
+def _parse_iso_to_ts(val: object) -> float:
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        v = float(val)
+        return v / 1000.0 if v > 1e12 else v
+    s = str(val).strip()
+    if not s:
+        return 0.0
+    try:
+        # Handle trailing Z or +00:00
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _decode_workspace_uris(raw: object) -> List[str]:
+    if not raw:
+        return []
+    items: List[str] = []
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    items = [str(x) for x in parsed]
+            except json.JSONDecodeError:
+                items = [s]
+        else:
+            items = [s]
+    paths: List[str] = []
+    for item in items:
+        if item.startswith("file://"):
+            p = urllib.parse.unquote(urllib.parse.urlparse(item).path)
+            paths.append(p.rstrip("/"))
+        elif item.startswith("/"):
+            paths.append(item.rstrip("/"))
+    return paths
+
+
+def _collect_agent_sessions(days: int = 14) -> List[dict]:
+    """Read recent top-level sessions from Antigravity, Codex, and Claude Code (strictly read-only)."""
+    cutoff_ts = (datetime.now() - timedelta(days=days)).timestamp()
+    sessions: List[dict] = []
+
+    # 1. Antigravity
+    agy_db = Path(os.environ.get("LLM_WIKI_AGY_DB", "~/.gemini/antigravity/conversation_summaries.db")).expanduser()
+    if agy_db.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{agy_db}?mode=ro", uri=True)
+            rows = conn.execute(
+                """
+                SELECT conversation_id, title, preview, workspace_uris, step_count, last_modified_time
+                FROM conversation_summaries
+                WHERE parent_conversation_id IS NULL OR parent_conversation_id = ''
+                ORDER BY last_modified_time DESC
+                LIMIT 300
+                """
+            ).fetchall()
+            conn.close()
+            for cid, title, preview, ws_uris, step_count, lmt in rows:
+                ts = _parse_iso_to_ts(lmt)
+                if ts < cutoff_ts:
+                    continue
+                ws_list = _decode_workspace_uris(ws_uris)
+                sessions.append({
+                    "agent": "antigravity",
+                    "session_id": str(cid),
+                    "title": (title or preview or "(untitled)").strip().replace("\n", " ")[:90],
+                    "preview": (preview or "").strip().replace("\n", " ")[:140],
+                    "cwds": ws_list,
+                    "updated_ts": ts,
+                    "updated_str": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M"),
+                    "metric": f"{step_count or 0} steps",
+                })
+        except sqlite3.Error:
+            pass
+
+    # 2. Codex
+    codex_db = Path(os.environ.get("LLM_WIKI_CODEX_DB", "~/.codex/state_5.sqlite")).expanduser()
+    if codex_db.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{codex_db}?mode=ro", uri=True)
+            rows = conn.execute(
+                """
+                SELECT id, cwd, title, first_user_message, updated_at, tokens_used
+                FROM threads
+                WHERE updated_at >= ? AND (attached_thread_parent_id IS NULL OR attached_thread_parent_id = '')
+                ORDER BY updated_at DESC
+                LIMIT 300
+                """,
+                (int(cutoff_ts),),
+            ).fetchall()
+            conn.close()
+            for tid, cwd, title, fum, ua, tok in rows:
+                ts = _parse_iso_to_ts(ua)
+                if ts < cutoff_ts:
+                    continue
+                title_clean = (title or fum or "(untitled)").strip().replace("\n", " ")[:90]
+                tok_m = f"{(tok or 0)/1_000_000:.1f}M tok" if (tok or 0) >= 1_000_000 else f"{(tok or 0)//1000}k tok"
+                sessions.append({
+                    "agent": "codex",
+                    "session_id": str(tid),
+                    "title": title_clean,
+                    "preview": (fum or "").strip().replace("\n", " ")[:140],
+                    "cwds": [str(cwd).rstrip("/")] if cwd else [],
+                    "updated_ts": ts,
+                    "updated_str": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M"),
+                    "metric": tok_m,
+                })
+        except sqlite3.Error:
+            pass
+
+    # 3. Claude Code
+    claude_dir = Path(os.environ.get("LLM_WIKI_CLAUDE_DIR", "~/.claude/projects")).expanduser()
+    if claude_dir.is_dir():
+        for jp in claude_dir.rglob("*.jsonl"):
+            if "subagents" in jp.parts:
+                continue
+            try:
+                st = jp.stat()
+            except OSError:
+                continue
+            if st.st_mtime < cutoff_ts:
+                continue
+            cwd_val = ""
+            first_msg = ""
+            try:
+                with jp.open("r", encoding="utf-8", errors="ignore") as f:
+                    for _ in range(40):
+                        line = f.readline()
+                        if not line:
+                            break
+                        try:
+                            obj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not cwd_val and isinstance(obj.get("cwd"), str):
+                            cwd_val = obj["cwd"].rstrip("/")
+                        if not first_msg and obj.get("type") == "user":
+                            msg = obj.get("message")
+                            if isinstance(msg, dict):
+                                c = msg.get("content")
+                                if isinstance(c, str) and c.strip():
+                                    first_msg = c.strip().replace("\n", " ")[:90]
+                                elif isinstance(c, list):
+                                    for blk in c:
+                                        if isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"].strip():
+                                            first_msg = blk["text"].strip().replace("\n", " ")[:90]
+                                            break
+                        if cwd_val and first_msg:
+                            break
+            except OSError:
+                continue
+            sessions.append({
+                "agent": "claude",
+                "session_id": jp.stem,
+                "title": first_msg or jp.stem[:40],
+                "preview": first_msg,
+                "cwds": [cwd_val] if cwd_val else [],
+                "updated_ts": st.st_mtime,
+                "updated_str": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                "metric": f"{st.st_size // 1024} KB",
+            })
+
+    sessions.sort(key=lambda s: -s["updated_ts"])
+    return sessions
+
+
+def _path_matches_root(cand_cwd: str, project_root: Path) -> bool:
+    if not cand_cwd:
+        return False
+    try:
+        c = Path(cand_cwd).resolve()
+        r = project_root.resolve()
+        return c == r or r in c.parents
+    except OSError:
+        return cand_cwd.rstrip("/") == str(project_root).rstrip("/")
+
+
+def _search_agent_sessions(query: str, days: int = 30, limit: int = 6) -> List[dict]:
+    terms = _extract_fuzzy_terms(query)
+    if not terms:
+        return []
+    pats = [re.compile(re.escape(t), re.IGNORECASE) for t in terms]
+    hits: List[Tuple[int, float, dict]] = []
+    for sess in _collect_agent_sessions(days=days):
+        hay = f"{sess['title']}\n{sess['preview']}\n{' '.join(sess['cwds'])}"
+        cnt = sum(1 for p in pats if p.search(hay))
+        if cnt > 0:
+            hits.append((cnt, sess["updated_ts"], sess))
+    hits.sort(key=lambda x: (-x[0], -x[1]))
+    return [h[2] for h in hits[:limit]]
+
+
+def _resolve_search_targets(args: argparse.Namespace) -> Tuple[List[Tuple[str, str, WikiPaths]], bool]:
+    """Build (scope, project_id, WikiPaths) target list for index/search."""
     use_hub = getattr(args, "hub", False)
     with_hub = getattr(args, "with_hub", False)
+    all_projects = getattr(args, "all_projects", False)
+    project_filter = getattr(args, "project", None)
 
-    flags = 0 if args.case_sensitive else re.IGNORECASE
-    if args.regex:
-        try:
-            patterns = [re.compile(args.query, flags)]
-        except re.error as exc:
-            print(f"Invalid regex: {exc}", file=sys.stderr)
-            return 1
+    targets: List[Tuple[str, str, WikiPaths]] = []
+    seen_wikis: Set[Path] = set()
+    use_hub_cache = False
+
+    def _add(scope: str, project_id: str, wpaths: WikiPaths) -> None:
+        key = wpaths.wiki_dir.resolve()
+        if key not in seen_wikis:
+            seen_wikis.add(key)
+            targets.append((scope, project_id, wpaths))
+
+    if all_projects or project_filter:
+        hub_paths = resolve_wiki_paths(args.root, use_hub=True) if use_hub else resolve_hub_paths()
+        if hub_paths is None:
+            hub_paths = resolve_wiki_paths(args.root)
+        use_hub_cache = hub_paths.is_hub
+        _add("hub", "hub", hub_paths)
+        for proj in _discover_registered_projects(hub_paths):
+            if project_filter and proj["project_id"] != project_filter:
+                continue
+            if proj["wiki_paths"]:
+                _add(f"proj:{proj['project_id']}", proj["project_id"], proj["wiki_paths"])
+        if project_filter and len(targets) == 1:
+            # Also try if cwd is that project
+            local = resolve_wiki_paths(args.root, exit_on_error=False)
+            if local and local.wiki_dir.resolve() not in seen_wikis:
+                _add(f"proj:{project_filter}", project_filter, local)
+        return targets, use_hub_cache
+
+    if use_hub:
+        hub_paths = resolve_wiki_paths(args.root, use_hub=True)
+        _add("hub", "hub", hub_paths)
+        return targets, True
+
+    proj_paths = resolve_wiki_paths(args.root)
+    _add("project", proj_paths.project_root.name, proj_paths)
+    if with_hub:
+        hub_paths = resolve_hub_paths()
+        if hub_paths and hub_paths.wiki_dir.resolve() != proj_paths.wiki_dir.resolve():
+            _add("hub", "hub", hub_paths)
+            use_hub_cache = True
+    return targets, use_hub_cache
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    targets, use_hub_cache = _resolve_search_targets(args)
+    if not targets:
+        print("Error: No wiki targets found to index.", file=sys.stderr)
+        return 1
+    db_path = _resolve_index_db_path(targets[0][2], use_hub_cache=use_hub_cache or getattr(args, "all_projects", False))
+    stats = _sync_index_db(db_path, targets, rebuild=getattr(args, "rebuild", False))
+
+    if getattr(args, "json", False):
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        return 0
+
+    print("=== Derived SQLite FTS5 Index Synced ===")
+    print(f"DB Path   : {stats['db_path']}")
+    print(f"Tokenizer : {stats['tokenizer']}")
+    print(f"Scopes    : {', '.join(stats['scopes'])}")
+    print(
+        f"Pages     : {stats['scanned']} scanned "
+        f"(upserted={stats['upserted']}, deleted={stats['deleted']}, total_in_db={stats['total_indexed']})"
+    )
+    print(f"Elapsed   : {stats['elapsed_ms']} ms")
+    return 0
+
+
+def cmd_catchup(args: argparse.Namespace) -> int:
+    use_hub = getattr(args, "hub", False)
+    project_filter = getattr(args, "project", None)
+    days = getattr(args, "days", 14)
+    max_items = getattr(args, "max_items", 5)
+
+    monitored: List[dict] = []
+    if use_hub or project_filter:
+        hub_paths = resolve_wiki_paths(args.root, use_hub=True)
+        for proj in _discover_registered_projects(hub_paths):
+            if project_filter and proj["project_id"] != project_filter:
+                continue
+            if proj["source_path"] is None:
+                continue
+            hot_p = proj["wiki_paths"].wiki_dir / "hot.md" if proj["wiki_paths"] else None
+            hot_mtime = hot_p.stat().st_mtime if (hot_p and hot_p.is_file()) else 0.0
+            monitored.append({
+                "project_id": proj["project_id"],
+                "root": proj["source_path"],
+                "hot_path": str(hot_p) if hot_p else "",
+                "hot_mtime": hot_mtime,
+                "card_mtime": proj["card_mtime"],
+            })
     else:
-        terms = [t for t in args.query.split() if t]
-        if not terms:
-            print("Empty search query.", file=sys.stderr)
-            return 1
-        patterns = [re.compile(re.escape(t), flags) for t in terms]
+        local = resolve_wiki_paths(args.root, exit_on_error=False)
+        if local and not local.is_hub:
+            hot_p = local.wiki_dir / "hot.md"
+            monitored.append({
+                "project_id": local.project_root.name,
+                "root": local.project_root,
+                "hot_path": str(hot_p) if hot_p.is_file() else "",
+                "hot_mtime": hot_p.stat().st_mtime if hot_p.is_file() else 0.0,
+                "card_mtime": 0.0,
+            })
+        else:
+            hub_paths = resolve_wiki_paths(args.root, use_hub=True)
+            for proj in _discover_registered_projects(hub_paths):
+                if proj["source_path"] is None:
+                    continue
+                hot_p = proj["wiki_paths"].wiki_dir / "hot.md" if proj["wiki_paths"] else None
+                monitored.append({
+                    "project_id": proj["project_id"],
+                    "root": proj["source_path"],
+                    "hot_path": str(hot_p) if hot_p else "",
+                    "hot_mtime": hot_p.stat().st_mtime if (hot_p and hot_p.is_file()) else 0.0,
+                    "card_mtime": proj["card_mtime"],
+                })
 
+    sessions = _collect_agent_sessions(days=days)
+    project_reports: List[dict] = []
+    claimed_ids: Set[str] = set()
+
+    for m in monitored:
+        newer: List[dict] = []
+        for s in sessions:
+            if any(_path_matches_root(c, m["root"]) for c in s["cwds"]):
+                claimed_ids.add(f"{s['agent']}:{s['session_id']}")
+                if s["updated_ts"] > m["hot_mtime"] + 60:
+                    newer.append(s)
+        drift_hours = round((m["card_mtime"] - m["hot_mtime"]) / 3600.0, 1) if (m["card_mtime"] and m["hot_mtime"]) else 0.0
+        project_reports.append({
+            "project_id": m["project_id"],
+            "root": str(m["root"]),
+            "hot_updated": datetime.fromtimestamp(m["hot_mtime"]).strftime("%Y-%m-%d %H:%M") if m["hot_mtime"] else "none",
+            "card_updated": datetime.fromtimestamp(m["card_mtime"]).strftime("%Y-%m-%d %H:%M") if m["card_mtime"] else "none",
+            "drift_hours": drift_hours,
+            "pending_sessions_count": len(newer),
+            "pending_sessions": newer[:max_items],
+        })
+
+    # Group unclaimed high-activity cwds
+    unclaimed_by_cwd: Dict[str, List[dict]] = {}
+    if not project_filter:
+        for s in sessions:
+            key_id = f"{s['agent']}:{s['session_id']}"
+            if key_id in claimed_ids:
+                continue
+            cwd_label = s["cwds"][0] if s["cwds"] else "(no-workspace)"
+            unclaimed_by_cwd.setdefault(cwd_label, []).append(s)
+    unclaimed_summary = [
+        {"cwd": k, "count": len(v), "latest": v[0]["updated_str"], "sample_title": v[0]["title"]}
+        for k, v in sorted(unclaimed_by_cwd.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:6]
+        if len(v) >= 2
+    ]
+
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "days": days,
+            "total_sessions_scanned": len(sessions),
+            "projects": project_reports,
+            "unclaimed_hot_workspaces": unclaimed_summary,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    lines: List[str] = [
+        f"=== Cross-Agent Session Catchup Radar (last {days}d, scanned={len(sessions)} sessions) ==="
+    ]
+    any_pending = False
+    for rep in project_reports:
+        drift_tag = ""
+        if abs(rep["drift_hours"]) >= 12.0:
+            drift_tag = f" | ⚠️ Hub card vs hot.md drift: {rep['drift_hours']:+.0f}h (card={rep['card_updated']})"
+        lines.append(
+            f"\n[{rep['project_id']}] hot.md={rep['hot_updated']} | newer_sessions={rep['pending_sessions_count']}{drift_tag}"
+        )
+        if rep["pending_sessions"]:
+            any_pending = True
+            for s in rep["pending_sessions"]:
+                lines.append(f"  - [{s['agent']:11s}] {s['updated_str']} ({s['metric']}) {s['title']}")
+            if rep["pending_sessions_count"] > len(rep["pending_sessions"]):
+                lines.append(f"  ... (+{rep['pending_sessions_count'] - len(rep['pending_sessions'])} more)")
+        else:
+            lines.append("  (synced — no newer agent sessions since hot.md)")
+
+    if unclaimed_summary:
+        lines.append("\n[Unregistered active workspaces (>=2 sessions)]")
+        for u in unclaimed_summary:
+            lines.append(f"  - {u['cwd']} ({u['count']} sessions, latest={u['latest']}): {u['sample_title']}")
+
+    if not any_pending and not project_reports:
+        lines.append("No registered projects found. Check 02_projects/*/project.md source_path.")
+
+    out = "\n".join(lines)
+    max_chars = getattr(args, "max_chars", 3500)
+    if max_chars > 0 and len(out) > max_chars:
+        out = out[:max_chars].rstrip() + "\n... [truncated; pass --project <id> or --max-chars 0]"
+    print(out)
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
     allowed_types: Optional[Set[str]] = None
     type_arg = getattr(args, "type", None)
     if type_arg:
         allowed_types = {t.strip().lower() for t in type_arg.split(",") if t.strip()}
     exclude_log = getattr(args, "exclude_log", False)
+    include_archive = getattr(args, "include_archive", False)
+    strict_and = getattr(args, "strict_and", False)
+    fuzzy = getattr(args, "fuzzy", False)
+    max_results = getattr(args, "max_results", 0)
 
-    targets: List[Tuple[str, WikiPaths]] = []
-    if use_hub:
-        hub_paths = resolve_wiki_paths(args.root, use_hub=True)
-        targets.append(("hub", hub_paths))
-    else:
-        proj_paths = resolve_wiki_paths(args.root)
-        targets.append(("project", proj_paths))
-        if with_hub:
-            hub_paths = resolve_hub_paths()
-            if hub_paths and hub_paths.wiki_dir.resolve() != proj_paths.wiki_dir.resolve():
-                targets.append(("hub", hub_paths))
+    if not args.query.strip():
+        print("Empty search query.", file=sys.stderr)
+        return 1
 
-    results: List[Tuple[int, str, str, str, List[Tuple[int, str]]]] = []
-    for scope, wpaths in targets:
-        results.extend(
-            _search_single_wiki(
-                wpaths, scope, patterns, allowed_types, exclude_log, args.include_archive
+    targets, use_hub_cache = _resolve_search_targets(args)
+    results: List[Tuple[float, str, str, str, List[Tuple[int, str]]]] = []
+    used_fuzzy = False
+    engine = "regex"
+
+    if args.regex or args.case_sensitive:
+        flags = 0 if args.case_sensitive else re.IGNORECASE
+        if args.regex:
+            try:
+                patterns = [re.compile(args.query, flags)]
+            except re.error as exc:
+                print(f"Invalid regex: {exc}", file=sys.stderr)
+                return 1
+        else:
+            terms = [t for t in args.query.split() if t]
+            patterns = [re.compile(re.escape(t), flags) for t in terms]
+        for scope, _, wpaths in targets:
+            results.extend(
+                _search_single_wiki(
+                    wpaths, scope, patterns, allowed_types, exclude_log, include_archive
+                )
             )
+    else:
+        engine = "sqlite-fts5"
+        db_path = _resolve_index_db_path(
+            targets[0][2], use_hub_cache=use_hub_cache or getattr(args, "all_projects", False)
+        )
+        _sync_index_db(db_path, targets, rebuild=False)
+        results, used_fuzzy = _query_index_db(
+            db_path,
+            [s for s, _, _ in targets],
+            args.query,
+            allowed_types,
+            exclude_log,
+            include_archive,
+            strict_and=strict_and,
+            fuzzy=fuzzy,
         )
 
     results.sort(key=lambda r: (-r[0], r[1], r[2]))
+    total_found = len(results)
+    if max_results > 0:
+        results = results[:max_results]
     multi_scope = len(targets) > 1
 
+    session_hits: List[dict] = []
+    if getattr(args, "include_sessions", False):
+        session_hits = _search_agent_sessions(args.query, days=30, limit=6)
+
     if getattr(args, "json", False):
-        payload = {
+        payload: dict = {
             "query": args.query,
+            "engine": engine,
+            "fuzzy_fallback": used_fuzzy,
             "count": len(results),
+            "total_count": total_found,
             "results": [
                 {
                     "scope": scope,
@@ -1303,10 +2140,13 @@ def cmd_search(args: argparse.Namespace) -> int:
                 for score, scope, rel_key, kind, hits in results
             ],
         }
+        if getattr(args, "include_sessions", False):
+            payload["sessions"] = session_hits
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    print(f"=== Search Results for '{args.query}' ({len(results)} page(s)) ===")
+    mode_note = " [fuzzy fallback]" if used_fuzzy else ""
+    print(f"=== Search Results for '{args.query}' ({len(results)}/{total_found} page(s), engine={engine}){mode_note} ===")
     for _, scope, rel_key, _, hits in results:
         prefix = f"[{scope}] " if multi_scope else ""
         print(f"- {prefix}[[{rel_key}]] ({len(hits)} line match(es))")
@@ -1314,6 +2154,11 @@ def cmd_search(args: argparse.Namespace) -> int:
             print(f"    L{lineno}: {snippet}")
         if len(hits) > args.max_snippets:
             print(f"    ... (+{len(hits) - args.max_snippets} more)")
+    if session_hits:
+        print(f"\n--- Matching Agent Sessions ({len(session_hits)}, last 30d) ---")
+        for s in session_hits:
+            cwd_tag = Path(s["cwds"][0]).name if s["cwds"] else "-"
+            print(f"- [{s['agent']:11s}] {s['updated_str']} [{cwd_tag}] {s['title']}")
     return 0
 
 
@@ -1715,6 +2560,8 @@ def cmd_brief(args: argparse.Namespace) -> int:
             hub_bundle = _collect_brief_bundle(hub_paths)
 
     project_card_text = ""
+    linked_project_hot = ""
+    linked_drift_note = ""
     if project_card_id:
         search_roots = [paths]
         if hub_bundle:
@@ -1732,6 +2579,22 @@ def cmd_brief(args: argparse.Namespace) -> int:
             print(f"Error: Project card '{project_card_id}' not found.", file=sys.stderr)
             return 1
         project_card_text = found_card.read_text(encoding="utf-8", errors="replace").strip()
+        fm_card = parse_frontmatter(project_card_text)
+        raw_src = str(fm_card.get("source_path", "") or fm_card.get("path", "")).strip()
+        if raw_src:
+            src_dir = Path(raw_src).expanduser()
+            if src_dir.is_dir():
+                lp = resolve_wiki_paths(str(src_dir), exit_on_error=False)
+                if lp and (lp.wiki_dir / "hot.md").is_file() and lp.wiki_dir.resolve() != paths.wiki_dir.resolve():
+                    lhot = lp.wiki_dir / "hot.md"
+                    linked_project_hot = lhot.read_text(encoding="utf-8", errors="replace").strip()
+                    card_mt = found_card.stat().st_mtime
+                    hot_mt = lhot.stat().st_mtime
+                    if abs(card_mt - hot_mt) >= 12 * 3600:
+                        linked_drift_note = (
+                            f"[drift notice: project.md={datetime.fromtimestamp(card_mt).strftime('%Y-%m-%d %H:%M')} "
+                            f"vs local wiki/hot.md={datetime.fromtimestamp(hot_mt).strftime('%Y-%m-%d %H:%M')}]"
+                        )
 
     if args.json:
         payload = {
@@ -1753,7 +2616,12 @@ def cmd_brief(args: argparse.Namespace) -> int:
                 hub_payload["index"] = hub_bundle["index"]
             payload["hub"] = hub_payload
         if project_card_text:
-            payload["project_card"] = {"id": project_card_id, "content": project_card_text}
+            card_obj: dict = {"id": project_card_id, "content": project_card_text}
+            if linked_project_hot:
+                card_obj["linked_hot"] = linked_project_hot
+            if linked_drift_note:
+                card_obj["drift_notice"] = linked_drift_note
+            payload["project_card"] = card_obj
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
@@ -1796,6 +2664,10 @@ def cmd_brief(args: argparse.Namespace) -> int:
         sections.append("\n[compact mode: purpose.md & index.md omitted; drop --compact or run 'search' for full navigation]")
     if project_card_text:
         sections.append(f"\n--- project.md ({project_card_id}) ---\n" + project_card_text)
+        if linked_drift_note:
+            sections.append(linked_drift_note)
+        if linked_project_hot:
+            sections.append(f"\n--- [Linked Project] {project_card_id}/wiki/hot.md ---\n" + linked_project_hot)
 
     output = "\n".join(sections)
     max_chars = args.max_chars
@@ -2068,17 +2940,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_idx.add_argument("--stdout", action="store_true", help="Print generated index block without writing")
     p_idx.add_argument("--force", action="store_true", help="Overwrite existing index.md even without markers")
 
-    p_search = sub.add_parser("search", help="Search pages with multi-term AND / regex, kind weighting, and optional Hub scope")
-    p_search.add_argument("query", help="Search query (space-separated terms for AND, or regex with --regex)")
+    p_search = sub.add_parser("search", help="Search pages via derived SQLite FTS5 trigram index (or regex), with cross-project & session support")
+    p_search.add_argument("query", help="Search query (multi-term FTS5 + fuzzy CN/EN fallback, or regex with --regex)")
     p_search.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Search Global Hub only")
     p_search.add_argument("--with-hub", action="store_true", help="Search both current project wiki and Global Hub")
+    p_search.add_argument("--all-projects", action="store_true", help="Search Global Hub + all local project wikis linked in 02_projects/*/project.md")
+    p_search.add_argument("--project", default=None, help="Search Global Hub + one specific registered project ID")
+    p_search.add_argument("--include-sessions", action="store_true", help="Also search recent Antigravity/Codex/Claude session titles & previews (read-only)")
+    p_search.add_argument("--fuzzy", action="store_true", help="Force OR + stopword-stripped fuzzy retrieval even on multi-term queries")
+    p_search.add_argument("--strict-and", action="store_true", help="Disable fuzzy fallback when strict AND returns 0 results")
     p_search.add_argument("-r", "--regex", action="store_true", help="Treat query as a regular expression")
     p_search.add_argument("-s", "--case-sensitive", action="store_true", help="Case-sensitive match")
     p_search.add_argument("--type", default=None, help="Filter by page kind (comma-separated: hot,topic,decision,entity,source,project,log)")
     p_search.add_argument("--exclude-log", action="store_true", help="Exclude log.md and archive/ from search results")
     p_search.add_argument("--include-archive", action="store_true", help="Also search archive/")
+    p_search.add_argument("--max-results", type=int, default=0, help="Cap returned pages (0 = unlimited, recommended 8 for tight context)")
     p_search.add_argument("--max-snippets", type=int, default=5, help="Max matching lines shown per page (default: 5)")
     p_search.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_dbidx = sub.add_parser("index", help="Build or incrementally sync the derived SQLite FTS5 trigram search index")
+    p_dbidx.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Index Global Hub")
+    p_dbidx.add_argument("--with-hub", action="store_true", help="Index current project + Global Hub")
+    p_dbidx.add_argument("--all-projects", action="store_true", help="Index Global Hub + all registered local project wikis")
+    p_dbidx.add_argument("--project", default=None, help="Index Global Hub + one specific registered project ID")
+    p_dbidx.add_argument("--rebuild", action="store_true", help="Drop and rebuild the derived SQLite index from scratch")
+    p_dbidx.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_catch = sub.add_parser("catchup", help="Detect Antigravity/Codex/Claude sessions newer than project wiki/hot.md")
+    p_catch.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Scan all projects registered in Global Hub")
+    p_catch.add_argument("--project", default=None, help="Focus on one registered project ID")
+    p_catch.add_argument("--days", type=int, default=14, help="Lookback window in days (default: 14)")
+    p_catch.add_argument("--max-items", type=int, default=5, help="Max pending sessions displayed per project (default: 5)")
+    p_catch.add_argument("--max-chars", type=int, default=3500, help="Character budget for catchup output (0 = unlimited, default: 3500)")
+    p_catch.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_arch = sub.add_parser("archive", help="Archive old log.md entries by month (newest-first, deduplicated)")
     p_arch.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Target Global Hub")
@@ -2109,6 +3003,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "mark-ingested": cmd_mark_ingested,
         "log": cmd_log,
         "build-index": cmd_build_index,
+        "index": cmd_index,
+        "catchup": cmd_catchup,
         "search": cmd_search,
         "archive": cmd_archive,
         "init": cmd_init,
