@@ -1,17 +1,19 @@
-# LLM Project Wiki (v3.1)
+# LLM Project Wiki (v3.2)
 
 [中文](README.md) | English
 
-A **dual-layer pure-Markdown SSOT + derived SQLite FTS5 index memory engine** combining **dynamic code/experiment distillation**, **Andrej Karpathy's LLM Wiki (`raw/` read-only layer → compiled `wiki/`)**, and a **cross-project Global Hub (`~/.wiki-hub/`)**, with built-in cross-agent session catchup radar (Antigravity / Codex / Claude Code) and optional ultra-light lifecycle hooks.
+A **dual-layer pure-Markdown SSOT + SQLite FTS5 / optional offline-semantic hybrid retrieval memory engine** combining **dynamic code/experiment distillation**, **Andrej Karpathy's LLM Wiki (`raw/` read-only layer → compiled `wiki/`)**, a **cross-project Global Hub (`~/.wiki-hub/`)**, and a **safe write-back / consolidation proposal queue**, with built-in cross-agent session catchup radar (Antigravity / Codex / Claude Code) and optional ultra-light lifecycle hooks.
 
 ![Demo](demo.gif)
 
-## 💡 Architecture (v3.1 Dual-Layer + Derived SQLite Index)
+## 💡 Architecture (v3.2 Dual-Layer Hybrid Memory + Derived Index)
 
 1. **Markdown SSOT + Disposable Derived SQLite FTS5 Index**: All knowledge stays in plain Git-friendly Markdown (human-auditable, Obsidian-native). A disposable derived index (`~/.wiki-hub/.cache/wiki_index.db` or `<project>/.wiki_cache/wiki_index.db`, gitignored) provides sub-100ms incremental sync, SQLite FTS5 `trigram` + BM25 ranking, and CN/EN stopword-aware fuzzy fallback.
 2. **Dual-Layer Memory (Global Hub + Project Wiki)**: Global Hub (`~/.wiki-hub/`) stores cross-project rules, entity profiles, compute locks, playbooks, and reusable portfolio highlights; per-project `wiki/` stays strictly isolated. `brief --hub --project <id>` dynamically links local `wiki/hot.md` and flags staleness drift.
-3. **Cross-Agent Session Catchup Radar (`catchup`) & Lifecycle Hook**: Read-only scan across Antigravity, Codex, and Claude Code session histories to surface sessions newer than each project's `hot.md`. Optional `scripts/wiki_hook.py` adds a 1-line `SessionStart` probe (0 tokens outside wiki repos), silent background `PostToolUse` re-indexing, and silent `Stop` pending-distill tracking.
-4. **Context-Guard First & Zero Dependencies**: Pure Python 3.9+ stdlib with L0/L1/L2 retrieval routing, `brief --compact`, `search` defaults of 5 pages × 2 ranked hits (±1 context line, 6000-char cap), and `hot.md` line/character budgets.
+3. **Hybrid Retrieval (FTS5 + Optional Offline Semantics)**: `scripts/wiki_semantic.py` splits pages into H1–H4 heading-aware chunks (`page_chunks`) and embeds them locally with `fastembed` + `BAAI/bge-small-zh-v1.5` (512-d, stored as float32 BLOBs in SQLite); `search` fuses FTS5 BM25 and dense-cosine ranks via RRF with recency decay and access weighting. Semantic deps live in the skill-local `.venv` (`fastembed` + `onnxruntime`) and gracefully fall back to plain FTS5 when absent.
+4. **Safe Write-back & Background Consolidation (Proposals)**: `scripts/wiki_consolidate.py` implements `Extract → Conflict Check → Proposal → Apply`: the Stop hook records `pending_distill` and drafts proposals when project files changed without a wiki update; `ADD / UPDATE / CONFLICT / SKIP` proposals live in `.cache/proposals/` (JSON + readable diff) and pass `old_text`, numeric-conflict and `hot.md` budget validation plus human confirmation before `proposals apply` — evergreen pages are never silently rewritten. `SKILL.md` also defines a task/phase-end write-back protocol (`consolidate --pack` → proposal → review).
+5. **Cross-Agent Session Catchup Radar (`catchup`) & Lifecycle Hook**: Read-only scan across Antigravity, Codex, and Claude Code session histories to surface sessions newer than each project's `hot.md`. Optional `scripts/wiki_hook.py` adds a 1-line `SessionStart` probe (0 tokens outside wiki repos), silent background `PostToolUse` re-indexing, and silent `Stop` pending-distill tracking.
+6. **Context-Budgeted Retrieval (L0/L1/L2) & Zero Core Dependencies**: Core runs on Python 3.9+ stdlib only; `search` defaults to 5 pages × 2 query-coverage-ranked hits (±1 context line, 6000-char cap; `--context` / `--max-chars` / `--exclude-hot` / `--include-hot` adjustable), demotes `hot.md` for non-status queries; `brief --compact` strips frontmatter and quick-link sections; `hot.md` line/character budgets stay enforced.
 
 ## Directory Structure
 
@@ -34,7 +36,7 @@ A **dual-layer pure-Markdown SSOT + derived SQLite FTS5 index memory engine** co
 
 ## CLI Tool (`scripts/wiki_helper.py` or `llm-wiki`)
 
-Runs with zero external packages (Python 3.9+ stdlib) directly from any project subdirectory, or install globally as `llm-wiki` via `uv tool install .` / `pipx install .`:
+Core runs with zero external packages (Python 3.9+ stdlib); optional semantic retrieval needs `fastembed` + `numpy` (`pip install .[semantic]`, or the skill-local `.venv`; falls back to FTS5 when absent). Run directly from any project subdirectory, or install globally as `llm-wiki` via `uv tool install .` / `pipx install .`:
 
 ```bash
 HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
@@ -48,11 +50,18 @@ python3 "$HELPER" brief --hub --compact --project <project_id>
 
 # Incrementally sync derived SQLite FTS5 (trigram) index across Hub + all linked project wikis
 python3 "$HELPER" index --all-projects
+python3 "$HELPER" index --all-projects --semantic     # also sync local offline semantic vectors
 
-# Derived SQLite FTS5 search with CN/EN fuzzy fallback, cross-project scope & optional session search
+# Hybrid search (FTS5 + offline semantic RRF; defaults: 5 pages, 2 hits/page, ±1 context line, 6000-char cap)
 python3 "$HELPER" search "ablation baseline" --all-projects --exclude-log --max-results 5
+python3 "$HELPER" search "GPU out of memory" --all-projects --exclude-log --mode fts   # force lexical
 python3 "$HELPER" search "ablation" --project <project_id> --include-sessions
 python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
+
+# Task-end write-back / background consolidation proposals (only writes .cache/proposals/, apply after review)
+python3 "$HELPER" consolidate --project <project_id> --pack
+python3 "$HELPER" proposals list
+python3 "$HELPER" proposals apply <proposal_id> --dry-run
 
 # Cross-agent session catchup radar (Antigravity / Codex / Claude Code sessions newer than hot.md)
 python3 "$HELPER" catchup --hub --days 14

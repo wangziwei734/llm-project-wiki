@@ -1,17 +1,19 @@
-# LLM Project Wiki (v3.1)
+# LLM Project Wiki (v3.2)
 
 [English](README.en.md) | 中文
 
-**双层纯 Markdown 真源 + SQLite FTS5 派生索引的跨平台 Agent 记忆引擎**——将「代码/实验动态蒸馏」、**Andrej Karpathy LLM Wiki（`raw/` 只读层 → `wiki/` 增量编译）** 与 **Global Hub 全局大脑（`~/.wiki-hub/`）** 合为一体，原生支持 Antigravity、Codex、Claude Code 三端会话雷达与轻量生命周期 Hook。
+**双层纯 Markdown 真源 + SQLite FTS5 / 离线语义混合检索的跨平台 Agent 记忆引擎**——将「代码/实验动态蒸馏」、**Andrej Karpathy LLM Wiki（`raw/` 只读层 → `wiki/` 增量编译）**、**Global Hub 全局大脑（`~/.wiki-hub/`）** 与 **安全的写回/整合提案队列** 合为一体，原生支持 Antigravity、Codex、Claude Code 三端会话雷达与轻量生命周期 Hook。
 
 ![Demo](demo.gif)
 
-## 💡 核心架构（v3.1 双层记忆 + 派生索引）
+## 💡 核心架构（v3.2 双层混合记忆 + 派生索引）
 
 1. **Markdown 唯一真源（SSOT）+ 可重建 SQLite FTS5 派生索引**：所有知识仍以纯 Markdown + Git 维护（可读、可 diff、兼容 Obsidian）；在此之上自动维护 `~/.wiki-hub/.cache/wiki_index.db`（或 `<project>/.wiki_cache/wiki_index.db`，`trigram` 分词 + BM25 + 中文疑问停用词软匹配兜底，毫秒级增量刷新，删除后 <100 ms 自动重建，不入 Git）。
 2. **双层架构（Global Hub + Project Wiki）**：Global Hub（`~/.wiki-hub/`）沉淀跨项目共性规则、实体档案、共享算力锁、方法卡与个人复用资产；各项目 `wiki/` 保持严格隔离；`brief --hub --project <id>` 自动联动读取项目本地 `wiki/hot.md` 并提示双源时间漂移。
-3. **三端未沉淀会话雷达（`catchup`）与轻量 Hook**：只读扫描 Antigravity / Codex / Claude Code 本地会话库，自动找出上次 `hot.md` 更新之后新产生但尚未 `distill` 的会话；配套可选轻量 3-Hook（`scripts/wiki_hook.py`）：`SessionStart` 1 行探针（≤60 tok，无 wiki 目录 0 开销）、`PostToolUse` 写后静默刷新索引、`Stop` 静默记录待沉淀线索。
-4. **严格上下文保护（L0/L1/L2）+ 零外部依赖**：纯 Python 3.9+ 标准库运行；`brief --compact`、`search` 默认 5 页 × 2 条命中行（±1 行上下文，6000 字符上限）与 `hot.md` 行数/字符数硬预算防上下文膨胀。
+3. **混合检索（FTS5 + 可选离线语义）**：`scripts/wiki_semantic.py` 按 H1–H4 标题分块（`page_chunks`），用本地 `fastembed` + `BAAI/bge-small-zh-v1.5`（512 维）编码 chunk 并以 float32 BLOB 存入 SQLite；`search` 走 FTS5 BM25 与稠密余弦的 RRF 融合（含时效衰减与访问加权）。语义依赖装在技能目录 `.venv`（`fastembed` + `onnxruntime`），未安装时自动回退纯 FTS5，核心仍零强依赖。
+4. **安全写回与后台整合（Proposals）**：`scripts/wiki_consolidate.py` 实现 `Extract → Conflict Check → Proposal → Apply`：Stop hook 在「改了项目文件却没更新 wiki」时记录 `pending_distill` 并后台生成草案；`ADD / UPDATE / CONFLICT / SKIP` 提案存 `.cache/proposals/`（JSON + 可读 Diff），经 `old_text`、数值冲突、`hot.md` 预算校验并由人工确认后才 `proposals apply`，绝不静默改常青页。`SKILL.md` 另定义任务/阶段收尾的写回协议（`consolidate --pack` → 提案 → 审阅）。
+5. **三端未沉淀会话雷达（`catchup`）与轻量 Hook**：只读扫描 Antigravity / Codex / Claude Code 本地会话库，自动找出上次 `hot.md` 更新之后新产生但尚未 `distill` 的会话；配套可选轻量 3-Hook（`scripts/wiki_hook.py`）：`SessionStart` 1 行探针（≤60 tok，无 wiki 目录 0 开销）、`PostToolUse` 写后静默刷新索引、`Stop` 静默记录待沉淀线索。
+6. **上下文预算化检索（L0/L1/L2）+ 核心零依赖**：核心纯 Python 3.9+ 标准库运行；`search` 默认 5 页 × 2 条按词覆盖度排序的命中行（±1 行上下文、6000 字符上限；`--context` / `--max-chars` / `--exclude-hot` / `--include-hot` 可调），非状态类查询自动降权 `hot.md`；`brief --compact` 去 frontmatter 与快捷跳转段落；`hot.md` 行数/字符数硬预算防上下文膨胀。
 
 ## 目录结构
 
@@ -34,7 +36,7 @@
 
 ## CLI 工具（`scripts/wiki_helper.py` 或 `llm-wiki`）
 
-无需任何第三方 Python 包（Python 3.9+ 标准库即可运行），支持直接运行脚本或通过 `uv tool install .` / `pipx install .` 安装为全局命令 `llm-wiki`：
+核心零依赖（Python 3.9+ 标准库即可运行）；可选语义检索需要 `fastembed` + `numpy`（`pip install .[semantic]`，或使用技能目录自带的 `.venv`，缺失时自动回退 FTS5）。支持直接运行脚本或通过 `uv tool install .` / `pipx install .` 安装为全局命令 `llm-wiki`：
 
 ```bash
 HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
@@ -48,11 +50,18 @@ python3 "$HELPER" brief --hub --compact --project <project_id>
 
 # 增量构建/同步 SQLite FTS5 (trigram) 派生索引（支持跨所有已注册项目）
 python3 "$HELPER" index --all-projects
+python3 "$HELPER" index --all-projects --semantic     # 同时增量同步本地离线语义向量
 
-# 跨项目 SQLite FTS5 搜索（支持中文停用词剥离软匹配、--include-sessions 穿透三端近期会话、--max-results 控上下文）
+# 跨项目混合检索（FTS5 + 离线语义 RRF；默认 5 页 / 每页 2 条命中行 / ±1 行上下文 / 6000 字符上限）
 python3 "$HELPER" search "引言 怎么写" --all-projects --exclude-log --max-results 5
+python3 "$HELPER" search "显存报错" --all-projects --exclude-log --mode fts   # 强制纯词法
 python3 "$HELPER" search "消融" --project <project_id> --include-sessions
 python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
+
+# 收尾写回 / 后台整合提案（只写 .cache/proposals/，人工确认后才 apply）
+python3 "$HELPER" consolidate --project <project_id> --pack
+python3 "$HELPER" proposals list
+python3 "$HELPER" proposals apply <proposal_id> --dry-run
 
 # 三端未沉淀会话雷达（对比 Antigravity / Codex / Claude Code 会话与各项目 hot.md 更新时间）
 python3 "$HELPER" catchup --hub --days 14
