@@ -1,114 +1,219 @@
-# LLM Project Wiki (v3.2)
+# LLM Project Wiki
 
 [中文](README.md) | English
 
-A **dual-layer pure-Markdown SSOT + SQLite FTS5 / optional offline-semantic hybrid retrieval memory engine** combining **dynamic code/experiment distillation**, **Andrej Karpathy's LLM Wiki (`raw/` read-only layer → compiled `wiki/`)**, a **cross-project Global Hub (`~/.wiki-hub/`)**, and a **safe write-back / consolidation proposal queue**, with built-in cross-agent session catchup radar (Antigravity / Codex / Claude Code) and optional ultra-light lifecycle hooks.
+**A second brain for AI coding agents** — turn what is worth keeping from your sessions into long-term memory that is reusable, auditable, and read on demand.
+
+Plain-Markdown single source of truth · derived SQLite index (FTS5 + optional offline semantics) · proposal-based write-back · one shared `~/.wiki-hub/` for Antigravity / Codex / Claude Code
 
 ![Demo](demo.gif)
 
-## 💡 Architecture (v3.2 Dual-Layer Hybrid Memory + Derived Index)
+> Real v3.2 CLI output on a synthetic demo wiki: `brief --compact` → hybrid search → write-back proposal → `--dry-run` preview.
 
-1. **Markdown SSOT + Disposable Derived SQLite FTS5 Index**: All knowledge stays in plain Git-friendly Markdown (human-auditable, Obsidian-native). A disposable derived index (`~/.wiki-hub/.cache/wiki_index.db` or `<project>/.wiki_cache/wiki_index.db`, gitignored) provides sub-100ms incremental sync, SQLite FTS5 `trigram` + BM25 ranking, and CN/EN stopword-aware fuzzy fallback.
-2. **Dual-Layer Memory (Global Hub + Project Wiki)**: Global Hub (`~/.wiki-hub/`) stores cross-project rules, entity profiles, compute locks, playbooks, and reusable portfolio highlights; per-project `wiki/` stays strictly isolated. `brief --hub --project <id>` dynamically links local `wiki/hot.md` and flags staleness drift.
-3. **Hybrid Retrieval (FTS5 + Optional Offline Semantics)**: `scripts/wiki_semantic.py` splits pages into H1–H4 heading-aware chunks (`page_chunks`) and embeds them locally with `fastembed` + `BAAI/bge-small-zh-v1.5` (512-d, stored as float32 BLOBs in SQLite); `search` fuses FTS5 BM25 and dense-cosine ranks via RRF with recency decay and access weighting. Semantic deps live in the skill-local `.venv` (`fastembed` + `onnxruntime`) and gracefully fall back to plain FTS5 when absent.
-4. **Safe Write-back & Background Consolidation (Proposals)**: `scripts/wiki_consolidate.py` implements `Extract → Conflict Check → Proposal → Apply`: the Stop hook records `pending_distill` and drafts proposals when project files changed without a wiki update; `ADD / UPDATE / CONFLICT / SKIP` proposals live in `.cache/proposals/` (JSON + readable diff) and pass `old_text`, numeric-conflict and `hot.md` budget validation plus human confirmation before `proposals apply` — evergreen pages are never silently rewritten. `SKILL.md` also defines a task/phase-end write-back protocol (`consolidate --pack` → proposal → review).
-5. **Cross-Agent Session Catchup Radar (`catchup`) & Lifecycle Hook**: Read-only scan across Antigravity, Codex, and Claude Code session histories to surface sessions newer than each project's `hot.md`. Optional `scripts/wiki_hook.py` adds a 1-line `SessionStart` probe (0 tokens outside wiki repos), silent background `PostToolUse` re-indexing, and silent `Stop` pending-distill tracking.
-6. **Context-Budgeted Retrieval (L0/L1/L2) & Zero Core Dependencies**: Core runs on Python 3.9+ stdlib only; `search` defaults to 5 pages × 2 query-coverage-ranked hits (±1 context line, 6000-char cap; `--context` / `--max-chars` / `--exclude-hot` / `--include-hot` adjustable), demotes `hot.md` for non-status queries; `brief --compact` strips frontmatter and quick-link sections; `hot.md` line/character budgets stay enforced.
+## Why it exists
 
-## Directory Structure
+| Without it | With it |
+| :--- | :--- |
+| Sessions end and conclusions stay buried in chat history | `raw/` holds evidence read-only; `wiki/` is compiled incrementally; live state lives in `hot.md` |
+| Every agent has amnesia; Codex doesn't know what Antigravity learned | Global Hub `~/.wiki-hub/` is shared across projects and agents; `catchup` spots un-distilled sessions across three agents |
+| Whole pages get dumped into context and noise buries the answer | `brief --compact` + budgeted `search`: default 5 pages, 2 ranked hits per page, ±1 context line, 6000-char cap |
+| Keyword search misses paraphrases and cross-lingual queries | FTS5 BM25 + offline dense vectors (`bge-small-zh`) fused with RRF; falls back to plain FTS5 without fastembed |
+| Letting the model "write memory by itself" feels risky | `consolidate` only drafts ADD / UPDATE / CONFLICT / SKIP proposals; conflict checks + human confirmation before `apply` |
 
-```text
-<project>/
-├── raw/                      # Layer 1: Immutable raw inputs (STRICTLY READ-ONLY)
-├── wiki/                     # Layer 2: AI-compiled Markdown knowledge base
-│   ├── purpose.md            # Project mission & red lines
-│   ├── hot.md                # Exclusive SSOT for live state (NO snapshot table in overview.md)
-│   ├── overview.md           # Low-frequency human-readable summary
-│   ├── index.md              # Navigation (protected AUTO-INDEX block) + Ingested Raw Manifest
-│   ├── log.md                # Newest-first append-only operation log
-│   ├── sources/              # 1-to-1 summaries/transcripts tracing to raw/
-│   ├── entities/             # Stable entities (people, datasets, systems)
-│   ├── decisions/            # Architecture & experiment trade-off records
-│   ├── topics/               # Cross-source rules, specs, and workflows
-│   └── archive/              # Monthly archived log entries (excluded from lint/index)
-└── AGENTS.md / CLAUDE.md     # Layer 3: Cold-start hook
+## How it works
+
+```mermaid
+flowchart TD
+    S["Sessions / code / experiments / meetings<br/>Antigravity · Codex · Claude Code"]
+    R["raw/ read-only sources<br/>immutable · SHA256 manifest"]
+    C["consolidate proposal queue<br/>ADD / UPDATE / CONFLICT / SKIP"]
+    W["wiki/ (project) + ~/.wiki-hub/ (Global Hub)<br/>plain Markdown SSOT"]
+    D[".cache/wiki_index.db<br/>disposable · FTS5 + vector BLOBs"]
+    K["Agent context window<br/>summaries + page names + line numbers"]
+
+    S -->|raw inputs| R
+    S -->|reusable conclusions| C
+    R -->|ingest / distill compile| W
+    C -->|human-reviewed proposals apply| W
+    W -->|incremental index| D
+    D -->|brief --compact / search budgeted output| K
+    K -.->|read by line on demand| W
 ```
 
-## CLI Tool (`scripts/wiki_helper.py` or `llm-wiki`)
+- **Markdown is always the single source of truth**; SQLite is a cache that can be deleted and rebuilt by the next `index` / `search`.
+- **Write-back is never silent**: proposals live in `.cache/proposals/` (JSON + readable diff); `old_text` must still exist, numeric conflicts are escalated to `CONFLICT`, and `hot.md` budget is checked.
 
-Core runs with zero external packages (Python 3.9+ stdlib); optional semantic retrieval needs `fastembed` + `numpy` (`pip install .[semantic]`, or the skill-local `.venv`; falls back to FTS5 when absent). Run directly from any project subdirectory, or install globally as `llm-wiki` via `uv tool install .` / `pipx install .`:
+## Features (v3.2)
+
+| Feature | What it does | Command |
+| :--- | :--- | :--- |
+| Dual-layer memory | Project `wiki/` and global `~/.wiki-hub/` stay isolated; Hub holds cross-project rules, entities, compute locks, reusable assets | `brief --with-hub --compact` |
+| Hybrid retrieval | FTS5 BM25 + dense cosine via RRF (`k=25`, `min_sim=0.45`, 60-day half-life recency + access weighting); `--mode auto\|hybrid\|fts\|semantic` | `search` |
+| Context budget | Default 5 pages × 2 query-coverage-ranked hits (±1 context line) · 6000-char cap · snippets skip YAML frontmatter · `hot.md` demoted for non-status queries | `search --context` / `--max-chars` / `--exclude-hot` |
+| Safe write-back | `Extract → Conflict Check → Proposal → Apply`; the Stop hook records `pending_distill` and drafts in the background when files changed without a wiki update | `consolidate` · `proposals` |
+| Cross-agent radar | Read-only scan of local Antigravity / Codex / Claude Code sessions newer than each `hot.md` | `catchup --hub` |
+| Stale-memory audit | Flags cold/stale `topics/` (no links, no hits) + `hot.md` line/char hard budgets | `lint --stale-days 90` |
+| Lightweight hooks | `SessionStart` 1-line probe (~65 tokens; 0 output outside wiki repos), `PostToolUse` silent incremental index, `Stop` pending-distill marker | `scripts/wiki_hook.py` |
+| Zero core deps | Python 3.9+ stdlib only; semantics is optional (fastembed + onnxruntime + numpy) | — |
+
+## 30-second quick start
 
 ```bash
 HELPER=~/.agents/skills/llm-project-wiki/scripts/wiki_helper.py
 
-# Initialize (presets: general / ml / research; lang: zh / en; layout: visible / hidden)
-python3 "$HELPER" init --preset ml --lang en --inject-rules auto
+# 1) Initialize a project wiki (presets: general / ml / research; zh / en templates; optional SessionStart rules)
+python3 "$HELPER" init --preset research --lang en --inject-rules auto
 
-# One-shot cold-start brief (--compact saves ~50% tokens; --project links local hot.md & flags drift)
+# 2) When you need background: compact brief + budgeted hybrid search
 python3 "$HELPER" brief --with-hub --compact
-python3 "$HELPER" brief --hub --compact --project <project_id>
+python3 "$HELPER" search "GPU out of memory" --all-projects --exclude-log
 
-# Incrementally sync derived SQLite FTS5 (trigram) index across Hub + all linked project wikis
-python3 "$HELPER" index --all-projects
-python3 "$HELPER" index --all-projects --semantic     # also sync local offline semantic vectors
-
-# Hybrid search (FTS5 + offline semantic RRF; defaults: 5 pages, 2 hits/page, ±1 context line, 6000-char cap)
-python3 "$HELPER" search "ablation baseline" --all-projects --exclude-log --max-results 5
-python3 "$HELPER" search "GPU out of memory" --all-projects --exclude-log --mode fts   # force lexical
-python3 "$HELPER" search "ablation" --project <project_id> --include-sessions
-python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
-
-# Task-end write-back / background consolidation proposals (only writes .cache/proposals/, apply after review)
+# 3) At task end: turn reusable conclusions into proposals, review, then apply
 python3 "$HELPER" consolidate --project <project_id> --pack
 python3 "$HELPER" proposals list
 python3 "$HELPER" proposals apply <proposal_id> --dry-run
+```
 
-# Cross-agent session catchup radar (Antigravity / Codex / Claude Code sessions newer than hot.md)
-python3 "$HELPER" catchup --hub --days 14
+## How memory is organised
 
-# Check raw/ for un-ingested, hash-modified, or missing source files (supports raw/.wikiignore, --json, --strict)
-python3 "$HELPER" check-raw
+```text
+~/.wiki-hub/                    # Global Hub: cross-project long-term memory
+├── 00_inbox/                   # shared raw drop box (renamed with --done after ingestion)
+├── 01_brain/                   # rules/ · entities/ · topics/ · sources/
+├── 02_projects/<id>/project.md # project card (source_path points back to the project dir)
+└── .cache/wiki_index.db        # derived cache (not in Git)
 
-# Atomically compute SHA256/MD5 for ingested raw files into wiki/.manifest.json + index.md Manifest table
-python3 "$HELPER" mark-ingested raw/chat1.png raw/notes.docx --source 2026-12-07_meeting
+<project>/
+├── raw/                        # Layer 1 immutable raw inputs (read-only; manifest stores SHA256)
+├── wiki/                       # Layer 2 compiled Markdown
+│   ├── hot.md                  # only live source of truth (SSOT, ≤150 lines / ≤4500 chars)
+│   ├── purpose.md              # mission and red lines
+│   ├── index.md                # navigation (AUTO-INDEX protected block) + Manifest
+│   ├── sources/ entities/ decisions/ topics/ log.md
+│   └── archive/                # monthly archived log entries
+└── AGENTS.md / CLAUDE.md       # Layer 3 optional cold-start rules
+```
 
-# Atomically prepend a timestamped entry to log.md (no duplicate H1 headers)
-python3 "$HELPER" log distill "Refresh ablation table" --files "[[hot]], [[decisions/ablation]]"
+Mapping to Agent Memory types:
 
-# Full health check: broken links, duplicate names, true orphans, unindexed pages, log headers,
-# overview SSOT violations, hot.md bloat, knowledge debt, raw integrity (--strict / --fail-on-new-raw / --json)
-python3 "$HELPER" lint --strict
+| Memory type | Where it lives here |
+| :--- | :--- |
+| Semantic (facts / rules) | `topics/`, `rules/`, `entities/`, `decisions/`, `project.md` |
+| Episodic (events / sources) | `raw/`, `sources/`, `log.md`, `pending_distill` |
+| Procedural (workflows) | `SKILL.md`, playbooks / skills, `scripts/` |
 
-# Safely refresh AUTO-INDEX block in index.md with auto-extracted summaries (preserves Manifest)
-python3 "$HELPER" build-index --by auto
+## CLI cheat sheet
 
-# Archive old log.md entries by month (deduplicated, newest-first; supports --dry-run)
-python3 "$HELPER" archive --threshold 50 --keep 15
+### Cold start & retrieval
+
+```bash
+python3 "$HELPER" brief --with-hub --compact            # meta + hot.md (frontmatter & quick links stripped)
+python3 "$HELPER" brief --hub --project <project_id>    # project card + linked local hot.md (with drift notice)
+python3 "$HELPER" search "GPU out of memory" --all-projects --exclude-log   # hybrid default; 5 pages / 2 hits / ±1 line / 6000 chars
+python3 "$HELPER" search "ablation" --hub --mode fts                        # force lexical
+python3 "$HELPER" search "quantum entanglement" --mode semantic             # semantic only (needs vectors)
+python3 "$HELPER" search "ablation" --project <project_id> --include-sessions   # also search recent session titles
+python3 "$HELPER" search "mAP.*0\.\d+" --regex --json                       # regex / machine-readable
+python3 "$HELPER" today --hub                           # weekly Top 3 + compute locks + pending inbox
+```
+
+`search` budget flags (all overridable on the command line):
+
+| Flag | Default | Effect |
+| :--- | :---: | :--- |
+| `--max-results` | 5 | Max pages returned (0 = unlimited) |
+| `--max-snippets` | 2 | Max hit lines per page (ranked by query-term coverage) |
+| `--context` | 1 | Context lines printed around each hit (0 = hit line only) |
+| `--max-chars` | 6000 | Total text output cap (0 = unlimited) |
+| `--exclude-hot` / `--include-hot` | auto | Status queries keep `hot.md` weight; others demote it; override with these flags |
+| `--min-sim` | 0.45 | Semantic similarity threshold |
+| `--mode` | auto | `auto` uses hybrid when vectors exist, else FTS5; force `hybrid` / `fts` / `semantic` |
+
+### Index & semantics
+
+```bash
+python3 "$HELPER" index --all-projects                  # incremental FTS5 sync (by mtime/size)
+python3 "$HELPER" index --all-projects --semantic       # also sync offline semantic vectors (reuse by chunk content_hash)
+python3 "$HELPER" index --all-projects --rebuild        # drop cache and rebuild
+```
+
+Default embedding model: `BAAI/bge-small-zh-v1.5` (512-d, local ONNX inference, ~90 MB cache). Dependencies live in the skill-local `.venv` (`fastembed` + `onnxruntime`) or via `pip install .[semantic]`; `wiki_semantic.py` mounts the skill `.venv` automatically and **falls back to plain FTS5 if fastembed is absent**.
+
+### Write-back & consolidation proposals
+
+```bash
+python3 "$HELPER" consolidate --project <id> --pack      # package un-distilled sessions / hook records / git changes for Agent analysis
+python3 "$HELPER" consolidate --project <id> --draft     # deterministic zero-API draft
+python3 "$HELPER" consolidate --project <id> --llm       # optional: extract via a configured OpenAI-compatible endpoint
+python3 "$HELPER" consolidate --project <id> --submit -  # Agent submits JSON proposal (checked: old_text, numeric conflicts, hot.md budget)
+python3 "$HELPER" proposals list                         # pending queue
+python3 "$HELPER" proposals show <id>                    # diff details
+python3 "$HELPER" proposals apply <id> --dry-run         # preview (CONFLICT blocked by default)
+python3 "$HELPER" proposals apply <id>                   # apply and record log
+```
+
+`SKILL.md` also defines a **task-end write-back protocol**: at the end of a phase with reusable conclusions, the Agent runs `consolidate --pack` → drafts 1–3 proposals → shows the diff for confirmation, without waiting for the user to say "consolidate".
+
+### Ingest & maintenance
+
+```bash
+python3 "$HELPER" check-raw                              # un-ingested / hash-changed / missing raw files
+python3 "$HELPER" mark-ingested raw/notes.docx --source 2026-12-07_meeting   # record SHA256/MD5 into manifest + index
+python3 "$HELPER" log distill "Update ablation table" --files "[[hot]]" --summary "latest metrics"
+python3 "$HELPER" lint --strict                          # broken links, orphans, budgets, raw sync, cold memory
+python3 "$HELPER" lint --hub --stale-days 90 --fail-on-stale   # stale/cold memory audit
+python3 "$HELPER" build-index --by auto                  # refresh AUTO-INDEX block in index.md
+python3 "$HELPER" archive --threshold 50 --keep 15       # monthly archive of old log entries
+python3 "$HELPER" catchup --hub --days 14                # cross-agent un-distilled session radar
 ```
 
 ## Install
 
-### Option 1: Agentic Install (Recommended)
+### Option 1: agentic install (recommended)
 
-Send this prompt to your AI coding assistant (Antigravity / Claude Code / Codex / Cursor):
+Send this to your agent (Antigravity / Codex / Claude Code):
 
-> Please install the `llm-project-wiki` skill from `https://github.com/wangziwei734/llm-project-wiki` into my global skills directory, then run `init --preset general --lang en --inject-rules auto` in this project.
+> Please install `https://github.com/wangziwei734/llm-project-wiki` into my global skills directory, run `init --preset general --lang en --inject-rules auto` in this project, and wire `scripts/wiki_hook.py` as the SessionStart / PostToolUse / Stop lifecycle hook.
 
-### Option 2: Manual Install
+### Option 2: manual
 
-Clone into a shared global skills directory and symlink across agents:
+```bash
+git clone https://github.com/wangziwei734/llm-project-wiki ~/.agents/skills/llm-project-wiki
+# symlink into each agent's skills dir as needed:
+#   ~/.codex/skills/llm-project-wiki
+#   ~/.claude/skills/llm-project-wiki
+#   ~/.gemini/config/skills/llm-project-wiki
+```
 
-- Shared root: `~/.agents/skills/llm-project-wiki/`
-- Antigravity: `~/.gemini/config/skills/llm-project-wiki/`
-- Claude Code: `~/.claude/skills/llm-project-wiki/`
-- Codex: `~/.codex/skills/llm-project-wiki/`
+Optional semantic dependencies (without them the semantic path falls back to FTS5):
 
-## Compatibility & Testing
+```bash
+cd ~/.agents/skills/llm-project-wiki
+python3 -m venv .venv && .venv/bin/pip install ".[semantic]"
+```
 
-- ✅ Pure Markdown + `[[wikilink]]` (with `|alias` and `#heading` anchors) + single-line & multi-line YAML frontmatter
-- ✅ Native [Obsidian](https://obsidian.md) Graph View & Git support
-- ✅ Backward-compatible with v1 `.ai_wiki/wiki/` layout
-- Run unit tests: `python3 -m unittest discover -s tests -v`
+### Optional: lifecycle hooks
+
+`scripts/wiki_hook.py <agent> <event>` (JSON payload on stdin; always fail-open):
+
+| Event | Behaviour | Output tokens |
+| :--- | :--- | :---: |
+| `SessionStart` | Injects one line only inside wiki directories (pending / proposals counts + commands) | ~65 |
+| `PostToolUse` | When wiki Markdown changes → debounced background `index --all-projects` | 0 |
+| `Stop` | Project files changed but wiki untouched → records `pending_distill`, debounced background `consolidate --draft` | 0 |
+
+## Design references
+
+- Andrej Karpathy's **LLM Wiki** idea: read-only `raw/` → compiled `wiki/`.
+- DeepLearning.AI **Agent Memory: Building Memory-Aware Agents** (Oracle): memory types, Memory Manager, write-back loop.
+- DeepLearning.AI **Context Engineering** (Chroma): Context Rot, budgeted tool output (pruning / compaction / scratchpad).
+
+## Compatibility & testing
+
+- ✅ Plain Markdown + `[[wikilink]]` (`|alias`, `#heading`) + standard YAML frontmatter
+- ✅ [Obsidian](https://obsidian.md) Graph View and Git friendly
+- ✅ Backward compatible with v1 `.ai_wiki/wiki/` layout
+- Tests: `python3 -m unittest discover -s tests -v` (27 tests: CLI, dual-layer linkage, FTS5, semantic RRF, proposal queue, plus context budget and snippet ranking)
 
 ## License
 
