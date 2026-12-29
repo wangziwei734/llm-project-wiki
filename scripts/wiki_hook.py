@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Unified ultra-lightweight lifecycle hook for llm-project-wiki (v3.1).
+"""Unified ultra-lightweight lifecycle hook for llm-project-wiki (v3.2).
 
 Supports Antigravity, Codex, and Claude Code with fail-open, <30ms fast paths:
-  - SessionStart: Injects a single-line (~60 tokens) radar hint ONLY when cwd
-    belongs to a project with wiki/hot.md (or ~/.wiki-hub). Never auto-inits.
-  - PostToolUse: Silently refreshes the derived SQLite FTS5 index in background
-    (debounced) when a wiki Markdown file is edited. 0 token output.
+  - SessionStart: Injects a single-line (~65 tokens) radar hint ONLY when cwd
+    belongs to a project with wiki/hot.md (or ~/.wiki-hub), including pending
+    distill count and pending consolidation proposal count. Never auto-inits.
+  - PostToolUse: Silently refreshes the derived SQLite FTS5 (+ incremental offline
+    semantic chunks if enabled) in background (debounced) when a wiki Markdown
+    file is edited. 0 token output.
   - Stop: Silently logs a lightweight pending-distill marker to
-    ~/.wiki-hub/.cache/pending_distill.jsonl when project files changed during
-    the session without touching wiki/. 0 token output.
+    ~/.wiki-hub/.cache/pending_distill.jsonl and triggers a debounced background
+    draft consolidation proposal when project files changed without touching wiki/.
 """
 
 from __future__ import annotations
@@ -26,8 +28,11 @@ from typing import Any, Dict, List, Optional
 HELPER_PATH = Path.home() / ".agents/skills/llm-project-wiki/scripts/wiki_helper.py"
 HUB_CACHE_DIR = Path.home() / ".wiki-hub/.cache"
 PENDING_FILE = HUB_CACHE_DIR / "pending_distill.jsonl"
+PROPOSALS_DIR = HUB_CACHE_DIR / "proposals"
 INDEX_STAMP_FILE = HUB_CACHE_DIR / ".last_hook_index_ts"
+CONSOLIDATE_STAMP_FILE = HUB_CACHE_DIR / ".last_hook_consolidate_ts"
 INDEX_DEBOUNCE_SEC = 2.0
+CONSOLIDATE_DEBOUNCE_SEC = 30.0
 
 TRACKED_EXTS = {".py", ".tex", ".md", ".yaml", ".yml", ".json", ".docx", ".pptx", ".sh", ".ts", ".js"}
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "runs", "weights", "datasets", ".cache", ".wiki_cache", "wiki", ".ai_wiki", "raw"}
@@ -204,6 +209,26 @@ def _wiki_touched_since(wiki_dir: Path, since_ts: float) -> bool:
     return False
 
 
+def _count_pending_proposals(project_root: Path, is_hub: bool) -> int:
+    if not PROPOSALS_DIR.is_dir():
+        return 0
+    target = str(project_root.resolve())
+    cnt = 0
+    try:
+        for p in PROPOSALS_DIR.glob("*.json"):
+            try:
+                rec = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if not isinstance(rec, dict) or rec.get("status") != "pending":
+                    continue
+                if is_hub or rec.get("project_root") == target:
+                    cnt += 1
+            except Exception:
+                continue
+    except OSError:
+        return 0
+    return cnt
+
+
 def _handle_session_start(agent: str, payload: Dict[str, Any]) -> str:
     cwd = _extract_cwd(payload)
     if cwd is None:
@@ -215,12 +240,15 @@ def _handle_session_start(agent: str, payload: Dict[str, Any]) -> str:
     hot_p: Path = ctx["hot"]
     hot_date = datetime.fromtimestamp(hot_p.stat().st_mtime).strftime("%Y-%m-%d") if hot_p.is_file() else "missing"
     pending = _count_pending_for_project(ctx["root"])
+    proposals = _count_pending_proposals(ctx["root"], ctx["is_hub"])
     pending_note = f" | pending_distill={pending}" if pending else ""
+    prop_note = f" | proposals={proposals}" if proposals else ""
     cmd_hint = "brief --hub --compact" if ctx["is_hub"] else "brief --with-hub --compact"
+    prop_hint = "；待审提案用 `proposals list`" if proposals else ""
     msg = (
-        f"[llm-wiki] {ctx['project']} (hot.md={hot_date}{pending_note}) — "
-        f"需要项目背景时跑 `wiki_helper.py {cmd_hint}`；跨库检索用 `search <词> --all-projects --exclude-log --max-results 8`；"
-        f"纯无关问答跳过读取。"
+        f"[llm-wiki] {ctx['project']} (hot.md={hot_date}{pending_note}{prop_note}) — "
+        f"需要项目背景时跑 `wiki_helper.py {cmd_hint}`；跨库检索用 `search <词> --all-projects --exclude-log --max-results 5`{prop_hint}；"
+        f"收尾有可沉淀结论就跑 `consolidate --pack` 提单（别等用户提醒）；纯无关问答跳过读取。"
     )
 
     is_claude_protocol = (
@@ -314,6 +342,37 @@ def _handle_stop(agent: str, payload: Dict[str, Any]) -> str:
             "session_id": sess_id,
             "changed_files": changed,
         })
+        # Debounced background draft consolidation (safe: writes only to .cache/proposals/)
+        should_spawn = True
+        try:
+            if CONSOLIDATE_STAMP_FILE.is_file():
+                last_ts = float(CONSOLIDATE_STAMP_FILE.read_text(encoding="utf-8").strip() or "0")
+                if now - last_ts < CONSOLIDATE_DEBOUNCE_SEC:
+                    should_spawn = False
+            if should_spawn:
+                HUB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                CONSOLIDATE_STAMP_FILE.write_text(f"{now:.3f}", encoding="utf-8")
+        except OSError:
+            should_spawn = False
+
+        if should_spawn and HELPER_PATH.is_file():
+            try:
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(HELPER_PATH),
+                        "--root",
+                        str(ctx["root"].resolve()),
+                        "consolidate",
+                        "--draft",
+                        "--background",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                pass
     return default_resp
 
 

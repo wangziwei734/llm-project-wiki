@@ -9,9 +9,9 @@
 ## 💡 核心架构（v3.1 双层记忆 + 派生索引）
 
 1. **Markdown 唯一真源（SSOT）+ 可重建 SQLite FTS5 派生索引**：所有知识仍以纯 Markdown + Git 维护（可读、可 diff、兼容 Obsidian）；在此之上自动维护 `~/.wiki-hub/.cache/wiki_index.db`（或 `<project>/.wiki_cache/wiki_index.db`，`trigram` 分词 + BM25 + 中文疑问停用词软匹配兜底，毫秒级增量刷新，删除后 <100 ms 自动重建，不入 Git）。
-2. **双层架构（Global Hub + Project Wiki）**：Global Hub（`~/.wiki-hub/`）沉淀跨项目共性规则、人物档案、算力锁、方法卡与求职资产；各项目 `wiki/` 保持严格隔离；`brief --hub --project <id>` 自动联动读取项目本地 `wiki/hot.md` 并提示双源时间漂移。
+2. **双层架构（Global Hub + Project Wiki）**：Global Hub（`~/.wiki-hub/`）沉淀跨项目共性规则、实体档案、共享算力锁、方法卡与个人复用资产；各项目 `wiki/` 保持严格隔离；`brief --hub --project <id>` 自动联动读取项目本地 `wiki/hot.md` 并提示双源时间漂移。
 3. **三端未沉淀会话雷达（`catchup`）与轻量 Hook**：只读扫描 Antigravity / Codex / Claude Code 本地会话库，自动找出上次 `hot.md` 更新之后新产生但尚未 `distill` 的会话；配套可选轻量 3-Hook（`scripts/wiki_hook.py`）：`SessionStart` 1 行探针（≤60 tok，无 wiki 目录 0 开销）、`PostToolUse` 写后静默刷新索引、`Stop` 静默记录待沉淀线索。
-4. **严格上下文保护（L0/L1/L2）+ 零外部依赖**：纯 Python 3.9+ 标准库运行；`brief --compact`、`--max-results 8` 与 `hot.md` 行数/字符数硬预算防上下文膨胀。
+4. **严格上下文保护（L0/L1/L2）+ 零外部依赖**：纯 Python 3.9+ 标准库运行；`brief --compact`、`search` 默认 5 页 × 2 条命中行（±1 行上下文，6000 字符上限）与 `hot.md` 行数/字符数硬预算防上下文膨胀。
 
 ## 目录结构
 
@@ -50,7 +50,7 @@ python3 "$HELPER" brief --hub --compact --project <project_id>
 python3 "$HELPER" index --all-projects
 
 # 跨项目 SQLite FTS5 搜索（支持中文停用词剥离软匹配、--include-sessions 穿透三端近期会话、--max-results 控上下文）
-python3 "$HELPER" search "引言 怎么写" --all-projects --exclude-log --max-results 8
+python3 "$HELPER" search "引言 怎么写" --all-projects --exclude-log --max-results 5
 python3 "$HELPER" search "消融" --project <project_id> --include-sessions
 python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
 

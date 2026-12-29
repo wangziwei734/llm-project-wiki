@@ -257,10 +257,10 @@ class TestCheckRawSearchArchive(unittest.TestCase):
             root = Path(tmp)
             run_cli("--root", str(root), "init", "--preset", "ml", "--lang", "en")
             (root / "wiki" / "decisions" / "yolo11.md").write_text(
-                "# YOLO11n Ablation\n\nAdding FM-Down improved mAP50 from 0.712 to 0.748.\n",
+                "# Detector Ablation\n\nAdding ConvBlock improved mAP50 from 0.712 to 0.748.\n",
                 encoding="utf-8",
             )
-            code, out, _ = run_cli("--root", str(root), "search", "FM-Down 0.748")
+            code, out, _ = run_cli("--root", str(root), "search", "ConvBlock 0.748")
             self.assertEqual(code, 0)
             self.assertIn("[[decisions/yolo11]]", out)
             self.assertIn("L3:", out)
@@ -480,25 +480,29 @@ class TestV21CommandsAndFixes(unittest.TestCase):
             run_cli("--root", str(root), "init", "--preset", "ml", "--lang", "en")
             # Verbose log mentions keyword 20 times, while hot.md mentions it once
             (root / "wiki" / "log.md").write_text(
-                "# Log\n\n" + "\n".join(f"## [2026-12-01 10:{i:02d}] distill | KOA_KEY entry {i}" for i in range(20)),
+                "# Log\n\n" + "\n".join(f"## [2026-12-01 10:{i:02d}] distill | METRIC_KEY entry {i}" for i in range(20)),
                 encoding="utf-8",
             )
-            (root / "wiki" / "hot.md").write_text("# Hot\n\nPrimary KOA_KEY metric: 0.8162\n", encoding="utf-8")
-            (root / "wiki" / "topics" / "guide.md").write_text("# Guide\n\nKOA_KEY rule details.\n", encoding="utf-8")
+            (root / "wiki" / "hot.md").write_text("# Hot\n\nPrimary METRIC_KEY metric: 0.8162\n", encoding="utf-8")
+            (root / "wiki" / "topics" / "guide.md").write_text("# Guide\n\nMETRIC_KEY rule details.\n", encoding="utf-8")
 
-            c, out, _ = run_cli("--root", str(root), "search", "KOA_KEY", "--json")
+            c, out, _ = run_cli("--root", str(root), "search", "METRIC_KEY", "--json")
             self.assertEqual(c, 0)
             res = json.loads(out)["results"]
-            self.assertEqual(res[0]["page"], "hot")
-            self.assertEqual(res[1]["page"], "topics/guide")
-            self.assertEqual(res[-1]["page"], "log")
+            # Non-status queries demote hot.md so durable pages win; status queries keep its boost
+            self.assertEqual(res[0]["page"], "topics/guide")
+            self.assertEqual({r["page"] for r in res}, {"topics/guide", "hot", "log"})
 
-            c_ex, out_ex, _ = run_cli("--root", str(root), "search", "KOA_KEY", "--exclude-log", "--json")
+            c_status, out_status, _ = run_cli("--root", str(root), "search", "METRIC_KEY 现在状态", "--json")
+            self.assertEqual(c_status, 0)
+            self.assertEqual(json.loads(out_status)["results"][0]["page"], "hot")
+
+            c_ex, out_ex, _ = run_cli("--root", str(root), "search", "METRIC_KEY", "--exclude-log", "--json")
             self.assertEqual(c_ex, 0)
             pages_ex = [r["page"] for r in json.loads(out_ex)["results"]]
             self.assertNotIn("log", pages_ex)
 
-            c_tp, out_tp, _ = run_cli("--root", str(root), "search", "KOA_KEY", "--type", "topic", "--json")
+            c_tp, out_tp, _ = run_cli("--root", str(root), "search", "METRIC_KEY", "--type", "topic", "--json")
             self.assertEqual(c_tp, 0)
             self.assertEqual([r["page"] for r in json.loads(out_tp)["results"]], ["topics/guide"])
 
@@ -525,6 +529,70 @@ class TestV21CommandsAndFixes(unittest.TestCase):
             data = json.loads(out3)
             self.assertEqual(data["meta"]["raw_new"], 1)
             self.assertEqual(data["raw_new_paths"], ["raw/pending.jpg"])
+
+    def test_search_snippet_ranking_context_and_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_cli("--root", str(root), "init", "--preset", "ml", "--lang", "en")
+            (root / "wiki" / "entities").mkdir(exist_ok=True)
+            (root / "wiki" / "entities" / "windows-machine.md").write_text(
+                "---\n"
+                "type: entity\n"
+                "summary: Windows host SSH access notes\n"
+                "tags: [ssh, windows]\n"
+                "---\n\n"
+                "# Windows 主机\n\n"
+                "- 用途：跑训练的 Windows 台式机\n"
+                "- SSH 连接配置：windows → 2889913417@10.126.126.2:22\n"
+                "- 宿主机：Windows 11\n",
+                encoding="utf-8",
+            )
+            c, out, err = run_cli("--root", str(root), "search", "ssh", "--json")
+            self.assertEqual(c, 0, err)
+            data = json.loads(out)
+            self.assertEqual(len(data["results"]), 1)
+            matches = data["results"][0]["matches"]
+            self.assertGreaterEqual(len(matches), 1)
+            self.assertEqual(matches[0]["line"], 10)
+            self.assertIn("10.126.126.2", matches[0]["snippet"])
+            self.assertNotIn("summary:", matches[0]["snippet"])
+
+            c_txt, out_txt, _ = run_cli("--root", str(root), "search", "ssh")
+            self.assertEqual(c_txt, 0)
+            self.assertIn("L10: - SSH 连接配置", out_txt)
+            self.assertIn("L9: - 用途", out_txt)
+            self.assertIn("L11: - 宿主机", out_txt)
+
+            c_ctx0, out_ctx0, _ = run_cli("--root", str(root), "search", "ssh", "--context", "0")
+            self.assertEqual(c_ctx0, 0)
+            self.assertIn("L10: - SSH 连接配置", out_ctx0)
+            self.assertNotIn("L9:", out_ctx0)
+            self.assertNotIn("L11:", out_ctx0)
+
+    def test_search_default_result_cap_and_exclude_hot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_cli("--root", str(root), "init", "--preset", "ml", "--lang", "en")
+            for i in range(10):
+                (root / "wiki" / "topics" / f"note-{i}.md").write_text(
+                    f"# Note {i}\n\nBUDGET_TOKEN item {i}\n", encoding="utf-8"
+                )
+            (root / "wiki" / "hot.md").write_text("# Hot\n\nBUDGET_TOKEN live status\n", encoding="utf-8")
+
+            c, out, err = run_cli("--root", str(root), "search", "BUDGET_TOKEN", "--json")
+            self.assertEqual(c, 0, err)
+            data = json.loads(out)
+            self.assertEqual(len(data["results"]), 5)
+
+            c0, out0, _ = run_cli("--root", str(root), "search", "BUDGET_TOKEN", "--max-results", "0", "--json")
+            self.assertEqual(c0, 0)
+            self.assertGreater(len(json.loads(out0)["results"]), 5)
+
+            c_ex, out_ex, _ = run_cli(
+                "--root", str(root), "search", "BUDGET_TOKEN", "--max-results", "0", "--exclude-hot", "--json"
+            )
+            self.assertEqual(c_ex, 0)
+            self.assertNotIn("hot", [r["page"] for r in json.loads(out_ex)["results"]])
 
 
 class TestV30DualLayerAndCustomConfig(unittest.TestCase):
@@ -748,7 +816,7 @@ class TestV31DerivedSqliteAndSessionRadar(unittest.TestCase):
         run_cli("--root", str(p_beta), "init", "--preset", "ml", "--lang", "zh")
         (p_alpha / "wiki" / "hot.md").write_text("# Alpha Hot\n\nLOCAL_ALPHA_METRIC=0.8812\n", encoding="utf-8")
         (p_alpha / "wiki" / "topics" / "ablation.md").write_text(
-            "# 消融实验\n\nFAFD-Net 模块消融提升了小目标召回率。\n", encoding="utf-8"
+            "# 消融实验\n\nDemoNet 模块消融提升了小目标召回率。\n", encoding="utf-8"
         )
         (p_beta / "wiki" / "hot.md").write_text("# Beta Hot\n\nLOCAL_BETA_METRIC=0.9531\n", encoding="utf-8")
 
@@ -796,6 +864,56 @@ class TestV31DerivedSqliteAndSessionRadar(unittest.TestCase):
                 c4, out4, err4 = run_cli("index", "--all-projects", "--json")
                 self.assertEqual(c4, 0, err4)
                 self.assertEqual(json.loads(out4)["deleted"], 1)
+            finally:
+                if old_env is None:
+                    os.environ.pop("LLM_WIKI_HUB", None)
+                else:
+                    os.environ["LLM_WIKI_HUB"] = old_env
+
+    def test_brief_compact_strips_frontmatter_and_quick_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Path(tmp) / "hub"
+            proj = Path(tmp) / "project"
+            (hub / "00_inbox" / "meetings").mkdir(parents=True)
+            (hub / "01_brain" / "lab" / "sources").mkdir(parents=True)
+            (hub / "01_brain" / "rules").mkdir(parents=True)
+            (hub / "02_projects" / "alpha").mkdir(parents=True)
+            (hub / ".wiki.json").write_text(
+                json.dumps({
+                    "wiki_dir": "01_brain",
+                    "raw_dir": "00_inbox",
+                    "done_suffix": "--done",
+                    "projects_dir": "02_projects",
+                    "hub_mode": True,
+                }),
+                encoding="utf-8",
+            )
+            (hub / "01_brain" / "purpose.md").write_text(
+                "# Hub Purpose\nShared cross-project layer.\n", encoding="utf-8"
+            )
+            (hub / "02_projects" / "alpha" / "project.md").write_text(
+                "---\nsummary: Alpha isolated card\n---\n# Alpha\n", encoding="utf-8"
+            )
+            (hub / "01_brain" / "hot.md").write_text(
+                "---\ntype: hot\ntags: [x]\n---\n# Hub Hot\n\n## Top 3\n1. Finish alpha benchmark\n\n"
+                "## 四、全局快捷跳转\n- link only\n",
+                encoding="utf-8",
+            )
+            run_cli("--root", str(proj), "init", "--preset", "ml", "--lang", "en")
+            (proj / "wiki" / "hot.md").write_text(
+                "---\ntype: hot\nupdated: 2026-12-28\n---\n# Project Hot\nHOT_SIGNAL_ONLY\n",
+                encoding="utf-8",
+            )
+            old_env = os.environ.get("LLM_WIKI_HUB")
+            os.environ["LLM_WIKI_HUB"] = str(hub)
+            try:
+                c, out, err = run_cli("--root", str(proj), "brief", "--with-hub", "--compact")
+                self.assertEqual(c, 0, err)
+                self.assertIn("Finish alpha benchmark", out)
+                self.assertIn("HOT_SIGNAL_ONLY", out)
+                self.assertNotIn("type: hot", out)
+                self.assertNotIn("全局快捷跳转", out)
+                self.assertNotIn("link only", out)
             finally:
                 if old_env is None:
                     os.environ.pop("LLM_WIKI_HUB", None)
@@ -865,7 +983,7 @@ class TestV31DerivedSqliteAndSessionRadar(unittest.TestCase):
                 (
                     "cid-1",
                     "Alpha 第三轮消融分析",
-                    "FAFD-Net 新消融结果",
+                    "DemoNet 新消融结果",
                     json.dumps([p_alpha.as_uri()]),
                     42,
                     datetime.fromtimestamp(now_ts - 600).isoformat(),
@@ -932,6 +1050,218 @@ class TestV31DerivedSqliteAndSessionRadar(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+
+class TestV32SemanticAndConsolidation(unittest.TestCase):
+    def _make_mock_embedder(self):
+        # Deterministic 5-dim orthogonal semantic space:
+        # [quantum/entanglement, gpu/vram/oom, detection/yolo/map, memory/consolidation, other]
+        def _embed(texts):
+            vecs = []
+            for t in texts:
+                low = t.lower()
+                v = [0.0, 0.0, 0.0, 0.0, 0.0]
+                if any(k in low for k in ("quantum", "entangle", "量子", "纠缠", "退相干")):
+                    v[0] += 1.0
+                if any(k in low for k in ("gpu", "vram", "oom", "显存", "cuda")):
+                    v[1] += 1.0
+                if any(k in low for k in ("yolo", "map", "检测", "ablation")):
+                    v[2] += 1.0
+                if any(k in low for k in ("memory", "consolidat", "记忆", "整合")):
+                    v[3] += 1.0
+                if sum(v) == 0.0:
+                    v[4] = 1.0
+                vecs.append(v)
+            return vecs
+        return _embed
+
+    def test_hybrid_semantic_chunk_sync_rrf_and_stale_audit(self):
+        import wiki_semantic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "sem_proj"
+            root.mkdir()
+            code, _, err = run_cli("--root", str(root), "init", "--preset", "ml", "--lang", "zh")
+            self.assertEqual(code, 0, err)
+
+            wiki = root / "wiki"
+            (wiki / "topics").mkdir(exist_ok=True)
+            (wiki / "topics" / "quantum-notes.md").write_text(
+                "---\ntype: topic\nupdated: 2026-12-28\n---\n\n"
+                "# 量子系统记录\n\n## 退相干控制\n\n量子纠缠态观测需要低温隔离。\n",
+                encoding="utf-8",
+            )
+            (wiki / "topics" / "gpu-tips.md").write_text(
+                "---\ntype: topic\nupdated: 2026-01-01\n---\n\n"
+                "# 显卡排错\n\n## 显存管理\n\n禁止开启 expandable_segments 防止 CUDA 异常。\n",
+                encoding="utf-8",
+            )
+            (wiki / "topics" / "cold-note.md").write_text(
+                "---\ntype: topic\nupdated: 2025-01-01\n---\n\n"
+                "# 历史冷笔记\n\n一段很久以前写过且无人引用的旧记录，长度足够避免被当成 stub 占位页面。\n" * 3,
+                encoding="utf-8",
+            )
+
+            wiki_semantic.set_embedder_override(self._make_mock_embedder(), model_name="mock-zh-en")
+            try:
+                # 1. Incremental semantic index
+                c1, out1, err1 = run_cli("--root", str(root), "index", "--semantic", "--json")
+                self.assertEqual(c1, 0, err1)
+                d1 = json.loads(out1)
+                self.assertTrue(d1["semantic"]["enabled"])
+                self.assertGreater(d1["semantic"]["embedded_chunks"], 0)
+
+                # Second run with no file changes should reuse 100% of chunks
+                c2, out2, err2 = run_cli("--root", str(root), "index", "--semantic", "--json")
+                self.assertEqual(c2, 0, err2)
+                d2 = json.loads(out2)
+                self.assertEqual(d2["semantic"]["embedded_chunks"], 0)
+                self.assertGreater(d2["semantic"]["reused_chunks"], 0)
+
+                # 2. Cross-lingual query ("quantum entanglement") misses pure FTS5, hits #1 in hybrid semantic!
+                c_fts, out_fts, _ = run_cli("--root", str(root), "search", "quantum entanglement", "--mode", "fts", "--json")
+                self.assertEqual(c_fts, 0)
+                self.assertEqual(json.loads(out_fts)["count"], 0)
+
+                c_hyb, out_hyb, err_hyb = run_cli("--root", str(root), "search", "quantum entanglement", "--mode", "auto", "--json")
+                self.assertEqual(c_hyb, 0, err_hyb)
+                d_hyb = json.loads(out_hyb)
+                self.assertEqual(d_hyb["engine"], "hybrid-fts5+semantic")
+                self.assertEqual(d_hyb["results"][0]["page"], "topics/quantum-notes")
+                self.assertIsNotNone(d_hyb["results"][0]["score_detail"]["sem_sim"])
+
+                # Search gpu-tips once so its access counter > 0 (exempt from cold memory)
+                c_gpu, _, _ = run_cli("--root", str(root), "search", "CUDA VRAM", "--mode", "auto", "--json")
+                self.assertEqual(c_gpu, 0)
+
+                # 3. Stale/Cold memory decay audit: cold-note should be flagged, gpu-tips should NOT
+                c_lint, out_lint, _ = run_cli("--root", str(root), "lint", "--stale-days", "90", "--json")
+                self.assertEqual(c_lint, 0)
+                d_lint = json.loads(out_lint)
+                cold_pages = [c["page"] for c in d_lint["cold_memories"]]
+                self.assertIn("topics/cold-note.md", cold_pages)
+                self.assertNotIn("topics/gpu-tips.md", cold_pages)
+
+                # --fail-on-stale + --strict exits 1
+                c_strict, _, _ = run_cli("--root", str(root), "lint", "--stale-days", "90", "--fail-on-stale", "--strict")
+                self.assertEqual(c_strict, 1)
+            finally:
+                wiki_semantic.reset_embedder_cache()
+
+    def test_safe_consolidation_proposals_conflict_guard_and_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub = tmp_path / "hub"
+            (hub / "01_brain").mkdir(parents=True)
+            (hub / "00_inbox").mkdir()
+            (hub / "02_projects" / "demo").mkdir(parents=True)
+            (hub / ".wiki.json").write_text(
+                json.dumps({"wiki_dir": "01_brain", "raw_dir": "00_inbox", "projects_dir": "02_projects", "hub_mode": True}),
+                encoding="utf-8",
+            )
+            (hub / "01_brain" / "hot.md").write_text("# Hub Hot\n\n## Top 3\n- Item A\n", encoding="utf-8")
+
+            proj = tmp_path / "demo_proj"
+            proj.mkdir()
+            run_cli("--root", str(proj), "init", "--preset", "ml", "--lang", "zh")
+            hot_p = proj / "wiki" / "hot.md"
+            hot_p.write_text(
+                "# Demo Hot\n\n## 当前指标\n- baseline mAP=0.72\n\n## 最近进展\n- 完成数据清洗\n",
+                encoding="utf-8",
+            )
+            (hub / "02_projects" / "demo" / "project.md").write_text(
+                f"---\ntype: project\nsource_path: {proj}\n---\n# Demo\n",
+                encoding="utf-8",
+            )
+
+            # Seed a pending_distill.jsonl marker as Stop hook would
+            pending_file = hub / ".cache" / "pending_distill.jsonl"
+            pending_file.parent.mkdir(parents=True, exist_ok=True)
+            pending_file.write_text(
+                json.dumps({
+                    "time": "2026-12-29 12:00",
+                    "agent": "agy",
+                    "project": "demo",
+                    "root": str(proj.resolve()),
+                    "session_id": "s-1",
+                    "changed_files": ["train.py"],
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            old_hub = os.environ.get("LLM_WIKI_HUB")
+            os.environ["LLM_WIKI_HUB"] = str(hub)
+            try:
+                # 1. Draft consolidation & deduplication
+                c_dr, out_dr, err_dr = run_cli("--root", str(proj), "consolidate", "--draft", "--json")
+                self.assertEqual(c_dr, 0, err_dr)
+                d_dr = json.loads(out_dr)
+                self.assertTrue(d_dr["created"])
+
+                c_dr2, out_dr2, _ = run_cli("--root", str(proj), "consolidate", "--draft", "--json")
+                self.assertEqual(c_dr2, 0)
+                self.assertTrue(json.loads(out_dr2).get("deduplicated"))
+
+                # 2. Submit structured proposal with safe UPDATE, safe ADD, and metric CONFLICT
+                prop_payload = {
+                    "proposal_id": "prop-test-01",
+                    "summary": "Update progress and test conflict guard",
+                    "items": [
+                        {
+                            "item_id": "i-upd",
+                            "action": "UPDATE",
+                            "target_page": "hot",
+                            "old_text": "- 完成数据清洗",
+                            "new_text": "- 完成数据清洗与 5-fold 切分",
+                            "evidence": "train.py",
+                        },
+                        {
+                            "item_id": "i-conflict",
+                            "action": "ADD",
+                            "target_page": "hot",
+                            "target_section": "## 当前指标",
+                            "new_text": "- new run mAP=0.79",
+                            "evidence": "eval.log",
+                        },
+                        {
+                            "item_id": "i-drift",
+                            "action": "UPDATE",
+                            "target_page": "hot",
+                            "old_text": "NON_EXISTENT_LINE",
+                            "new_text": "- should escalate",
+                        },
+                    ],
+                }
+                prop_file = tmp_path / "submit.json"
+                prop_file.write_text(json.dumps(prop_payload, ensure_ascii=False), encoding="utf-8")
+
+                c_sub, out_sub, err_sub = run_cli("--root", str(proj), "consolidate", "--submit", str(prop_file), "--json")
+                self.assertEqual(c_sub, 0, err_sub)
+                sub_items = {it["item_id"]: it for it in json.loads(out_sub)["proposal"]["items"]}
+                self.assertEqual(sub_items["i-upd"]["action"], "UPDATE")
+                self.assertEqual(sub_items["i-conflict"]["action"], "CONFLICT")
+                self.assertEqual(sub_items["i-drift"]["action"], "CONFLICT")
+
+                # 3. Safe apply: applies i-upd, blocks i-conflict & i-drift, logs distill, clears pending_distill
+                c_app, out_app, err_app = run_cli("--root", str(proj), "proposals", "apply", "prop-test-01", "--json")
+                self.assertEqual(c_app, 0, err_app)
+                d_app = json.loads(out_app)
+                self.assertEqual([a["item_id"] for a in d_app["applied"]], ["i-upd"])
+                self.assertEqual(len(d_app["blocked_conflicts"]), 2)
+                self.assertIn("完成数据清洗与 5-fold 切分", hot_p.read_text(encoding="utf-8"))
+                self.assertNotIn("mAP=0.79", hot_p.read_text(encoding="utf-8"))
+                self.assertIn("Apply consolidation proposal prop-test-01", (proj / "wiki" / "log.md").read_text(encoding="utf-8"))
+                self.assertEqual(pending_file.read_text(encoding="utf-8").strip(), "")
+
+                # 4. Reject remaining conflict items cleanly
+                c_rej, out_rej, err_rej = run_cli("--root", str(proj), "proposals", "reject", "prop-test-01", "--reason", "manual resolve", "--json")
+                self.assertEqual(c_rej, 0, err_rej)
+                self.assertEqual(json.loads(out_rej)["proposal_status"], "rejected")
+            finally:
+                if old_hub is None:
+                    os.environ.pop("LLM_WIKI_HUB", None)
+                else:
+                    os.environ["LLM_WIKI_HUB"] = old_hub
 
 
 if __name__ == "__main__":

@@ -9,9 +9,9 @@ A **dual-layer pure-Markdown SSOT + derived SQLite FTS5 index memory engine** co
 ## 💡 Architecture (v3.1 Dual-Layer + Derived SQLite Index)
 
 1. **Markdown SSOT + Disposable Derived SQLite FTS5 Index**: All knowledge stays in plain Git-friendly Markdown (human-auditable, Obsidian-native). A disposable derived index (`~/.wiki-hub/.cache/wiki_index.db` or `<project>/.wiki_cache/wiki_index.db`, gitignored) provides sub-100ms incremental sync, SQLite FTS5 `trigram` + BM25 ranking, and CN/EN stopword-aware fuzzy fallback.
-2. **Dual-Layer Memory (Global Hub + Project Wiki)**: Global Hub (`~/.wiki-hub/`) stores cross-project rules, entity profiles, compute locks, playbooks, and career assets; per-project `wiki/` stays strictly isolated. `brief --hub --project <id>` dynamically links local `wiki/hot.md` and flags staleness drift.
+2. **Dual-Layer Memory (Global Hub + Project Wiki)**: Global Hub (`~/.wiki-hub/`) stores cross-project rules, entity profiles, compute locks, playbooks, and reusable portfolio highlights; per-project `wiki/` stays strictly isolated. `brief --hub --project <id>` dynamically links local `wiki/hot.md` and flags staleness drift.
 3. **Cross-Agent Session Catchup Radar (`catchup`) & Lifecycle Hook**: Read-only scan across Antigravity, Codex, and Claude Code session histories to surface sessions newer than each project's `hot.md`. Optional `scripts/wiki_hook.py` adds a 1-line `SessionStart` probe (0 tokens outside wiki repos), silent background `PostToolUse` re-indexing, and silent `Stop` pending-distill tracking.
-4. **Context-Guard First & Zero Dependencies**: Pure Python 3.9+ stdlib with L0/L1/L2 retrieval routing, `brief --compact`, `--max-results` caps, and `hot.md` line/character budgets.
+4. **Context-Guard First & Zero Dependencies**: Pure Python 3.9+ stdlib with L0/L1/L2 retrieval routing, `brief --compact`, `search` defaults of 5 pages × 2 ranked hits (±1 context line, 6000-char cap), and `hot.md` line/character budgets.
 
 ## Directory Structure
 
@@ -50,7 +50,7 @@ python3 "$HELPER" brief --hub --compact --project <project_id>
 python3 "$HELPER" index --all-projects
 
 # Derived SQLite FTS5 search with CN/EN fuzzy fallback, cross-project scope & optional session search
-python3 "$HELPER" search "ablation baseline" --all-projects --exclude-log --max-results 8
+python3 "$HELPER" search "ablation baseline" --all-projects --exclude-log --max-results 5
 python3 "$HELPER" search "ablation" --project <project_id> --include-sessions
 python3 "$HELPER" search "mAP.*0\.\d+" --regex --json
 

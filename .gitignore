@@ -1,7 +1,11 @@
-# Python caches
+# Python caches & local virtualenvs
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
+venv/
+.wiki_cache/
+.cache/
 
 # OS generated files
 .DS_Store

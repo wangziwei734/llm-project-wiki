@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LLM Project Wiki CLI Helper (v3.1).
+"""LLM Project Wiki CLI Helper (v3.2).
 
 Zero-dependency standard-library utility supporting dual-layer memory:
 - Project Wiki layouts:
@@ -8,8 +8,9 @@ Zero-dependency standard-library utility supporting dual-layer memory:
   - Legacy hidden layout:           `<project>/.ai_wiki/wiki/`
 - Global Hub (`LLM_WIKI_HUB` > `~/.config/llm-wiki/config.json` > `~/.wiki-hub`)
   with cross-layer `brief --with-hub`, `search --hub/--with-hub/--all-projects`,
-  `index` (derived SQLite FTS5 trigram index), `catchup` (cross-agent session radar),
-  and `today`.
+  `index` (derived SQLite FTS5 trigram + optional offline semantic embeddings),
+  `catchup` (cross-agent session radar), `consolidate` / `proposals` (safe
+  background consolidation with ADD/UPDATE/CONFLICT review), and `today`.
 """
 
 from __future__ import annotations
@@ -29,6 +30,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+
+def _import_sibling(module_name: str):
+    """Import sibling helper module whether invoked via script path or installed package."""
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    return __import__(module_name)
 
 
 SPECIAL_PAGES = {"index", "log", "hot", "overview", "purpose"}
@@ -903,6 +912,43 @@ def cmd_lint(args: argparse.Namespace) -> int:
     n_mod = len(raw_status["modified"])
     n_mis = len(raw_status["missing"])
 
+    # 11. Stale / Cold Memory decay audit (old + 0 incoming links + 0 search hits)
+    stale_days = getattr(args, "stale_days", 90)
+    fail_on_stale = getattr(args, "fail_on_stale", False)
+    cold_memories: List[Tuple[str, int, int]] = []
+    if stale_days > 0:
+        access_map: Dict[str, int] = {}
+        try:
+            db_cand = _resolve_index_db_path(paths, use_hub_cache=paths.is_hub)
+            if db_cand.is_file():
+                sem_mod = _import_sibling("wiki_semantic")
+                scope_label = "hub" if paths.is_hub else f"proj:{paths.project_root.name}"
+                _, access_map = sem_mod.load_page_metadata_map(db_cand, [scope_label, "project"])
+        except Exception:
+            access_map = {}
+
+        for rel_key, data in sorted(files.items()):
+            if data["basename"] in SPECIAL_PAGES:
+                continue
+            if _page_kind(data) in ("source", "archive", "log"):
+                continue
+            if incoming_links.get(rel_key, 0) > 0:
+                continue
+            fm = data["fm"]
+            ts = (
+                _parse_date_str(fm.get("updated"))
+                or _parse_date_str(fm.get("date"))
+                or _parse_date_str(fm.get("created"))
+                or datetime.fromtimestamp(data["mtime"])
+            )
+            age_days = (now - ts).days
+            if age_days < stale_days:
+                continue
+            scope_prefix = "hub" if paths.is_hub else f"proj:{paths.project_root.name}"
+            hits = access_map.get(f"{scope_prefix}::{rel_key}", 0) + access_map.get(f"project::{rel_key}", 0)
+            if hits == 0:
+                cold_memories.append((rel_key, age_days, hits))
+
     errors = (
         len(dead_links)
         + len(dup_basenames)
@@ -917,6 +963,7 @@ def cmd_lint(args: argparse.Namespace) -> int:
         + n_mod
         + n_mis
         + (n_new if fail_on_new_raw else 0)
+        + (len(cold_memories) if fail_on_stale else 0)
     )
 
     if getattr(args, "json", False):
@@ -933,6 +980,7 @@ def cmd_lint(args: argparse.Namespace) -> int:
             "orphans": [f"{o}.md" for o in orphans],
             "unindexed": [f"{u}.md" for u in unindexed],
             "stale_stubs": [{"page": f"{r}.md", "age_days": a, "source": s} for r, a, s in stale_stubs],
+            "cold_memories": [{"page": f"{r}.md", "age_days": a, "search_hits": h} for r, a, h in cold_memories],
             "hot_lines": hot_lines,
             "max_hot_lines": max_hot_lines,
             "hot_chars": hot_chars,
@@ -1008,6 +1056,14 @@ def cmd_lint(args: argparse.Namespace) -> int:
             print(f"\n{icon} Pending Raw Ingest: {n_new} new file(s) (run 'check-raw' for details).")
         if not (n_new or n_mod or n_mis):
             print(f"\n🟢 Raw Sources: {raw_status['synced']}/{raw_status['total_raw']} synced.")
+
+    if cold_memories:
+        icon = "🟡" if fail_on_stale else "ℹ️ "
+        print(f"\n{icon} Cold / Stale Memory Candidates (>{stale_days}d untouched, 0 incoming links, 0 search hits):")
+        for rel_key, age, hits in cold_memories[:10]:
+            print(f"  - {rel_key}.md ({age}d old, hits={hits}) — consider archiving or merging")
+        if len(cold_memories) > 10:
+            print(f"  ... (+{len(cold_memories) - 10} more)")
 
     if deprecated_hits or todo_hits:
         dep_total = sum(c for _, c in deprecated_hits)
@@ -1212,13 +1268,7 @@ def _search_single_wiki(
         if not all(p.search(haystack) for p in patterns):
             continue
 
-        line_hits: List[Tuple[int, str]] = []
-        for idx, line in enumerate(data["content"].splitlines(), 1):
-            if any(p.search(line) for p in patterns):
-                snippet = line.strip()
-                if len(snippet) > 120:
-                    snippet = snippet[:117] + "..."
-                line_hits.append((idx, snippet))
+        line_hits = _rank_snippet_lines(data["content"].splitlines(), patterns)
 
         score = min(len(line_hits), 15) + _KIND_WEIGHT.get(kind, 8)
         meta_text = f"{rel_key} {data['title']} {' '.join(data['tags'])} {' '.join(data['aliases'])}"
@@ -1233,13 +1283,7 @@ def _search_single_wiki(
             rel_key = pc.relative_to(paths.project_root).as_posix()[:-3]
             if not all(p.search(f"{rel_key}\n{content}") for p in patterns):
                 continue
-            line_hits = []
-            for idx, line in enumerate(content.splitlines(), 1):
-                if any(p.search(line) for p in patterns):
-                    snippet = line.strip()
-                    if len(snippet) > 120:
-                        snippet = snippet[:117] + "..."
-                    line_hits.append((idx, snippet))
+            line_hits = _rank_snippet_lines(content.splitlines(), patterns)
             score = min(len(line_hits), 15) + 16
             results.append((score, scope, rel_key, "project", line_hits))
     return results
@@ -1543,6 +1587,84 @@ def _fts_quote(term: str) -> str:
     return '"' + term.replace('"', '""') + '"'
 
 
+def _frontmatter_line_count(lines: Sequence[str]) -> int:
+    """Return 1-based line count of a leading YAML frontmatter block (0 if none)."""
+    if not lines or lines[0].strip() != "---":
+        return 0
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            return idx + 1
+    return 0
+
+
+def _rank_snippet_lines(lines: Sequence[str], pats: Sequence[re.Pattern]) -> List[Tuple[int, str]]:
+    """Order matching lines by query-term coverage; prefer body lines over metadata/headings."""
+    fm_end = _frontmatter_line_count(lines)
+    body: List[Tuple[int, int, int]] = []
+    meta: List[Tuple[int, int, int]] = []
+    for idx, line in enumerate(lines, 1):
+        n_terms = sum(1 for pat in pats if pat.search(line))
+        if not n_terms:
+            continue
+        heading = 1 if line.lstrip().startswith("#") else 0
+        (meta if idx <= fm_end else body).append((n_terms, heading, idx))
+    ranked = sorted(body, key=lambda x: (-x[0], x[1], x[2]))
+    if not ranked:
+        ranked = sorted(meta, key=lambda x: (-x[0], x[2]))
+    out: List[Tuple[int, str]] = []
+    for _, _, idx in ranked:
+        snippet = lines[idx - 1].strip()
+        if len(snippet) > 120:
+            snippet = snippet[:117] + "..."
+        out.append((idx, snippet))
+    return out
+
+
+def _load_index_page_lines(db_path: Path, page_id: str) -> Optional[List[str]]:
+    """Load stored page content lines for snippet context windows."""
+    try:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            row = conn.execute("SELECT content FROM pages WHERE page_id = ?", (page_id,)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return row[0].splitlines() if row else None
+
+
+_STATUS_QUERY_RE = re.compile(
+    r"(现在|今天|当前|最新|最近|本周|这周|状态|进展|进度|下一步|待办|安排|计划|"
+    r"\b(now|today|current|status|latest|recent|next|progress)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_status_query(query: str) -> bool:
+    return bool(_STATUS_QUERY_RE.search(query))
+
+
+def _compact_markdown_for_brief(raw: str) -> str:
+    """Strip YAML frontmatter and pure quick-link sections for compact brief context."""
+    lines = raw.splitlines()
+    start = _frontmatter_line_count(lines)
+    out: List[str] = []
+    skip_level: Optional[int] = None
+    for line in lines[start:]:
+        m = re.match(r"^(#{1,6})\s+(.*)$", line)
+        if m:
+            level = len(m.group(1))
+            if skip_level is not None and level <= skip_level:
+                skip_level = None
+            if re.search(r"(快捷跳转|快速跳转|快捷链接|quick links|quick navigation)", m.group(2), re.I):
+                skip_level = level
+                continue
+        if skip_level is not None:
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
 def _query_index_db(
     db_path: Path,
     scopes: Sequence[str],
@@ -1552,10 +1674,12 @@ def _query_index_db(
     include_archive: bool,
     strict_and: bool = False,
     fuzzy: bool = False,
+    kind_weights: Optional[Dict[str, float]] = None,
 ) -> Tuple[List[Tuple[float, str, str, str, List[Tuple[int, str]]]], bool]:
     """Query derived SQLite FTS5 index. Returns (results, used_fuzzy_fallback)."""
     if not scopes:
         return [], False
+    kw = kind_weights if kind_weights is not None else _KIND_WEIGHT
     conn = sqlite3.connect(str(db_path))
     try:
         tok_row = conn.execute("SELECT value FROM meta WHERE key='fts_tokenizer'").fetchone()
@@ -1624,17 +1748,13 @@ def _query_index_db(
                 if not require_all and matched_count == 0:
                     continue
 
-                line_hits: List[Tuple[int, str]] = []
-                for idx, line in enumerate(content.splitlines(), 1):
-                    if any(pat.search(line) for pat in pats):
-                        snippet = line.strip()
-                        if len(snippet) > 120:
-                            snippet = snippet[:117] + "..."
-                        line_hits.append((idx, snippet))
+                lines = content.splitlines()
+                n_hit_lines = sum(1 for line in lines if any(pat.search(line) for pat in pats))
+                line_hits = _rank_snippet_lines(lines, pats)
 
                 coverage_bonus = (matched_count / len(pats)) * 30.0 if not require_all else 0.0
                 bm25_bonus = bm25_map.get(pid, 0.0)
-                score = round(min(len(line_hits), 15) + _KIND_WEIGHT.get(kind, 8) + coverage_bonus + bm25_bonus, 2)
+                score = round(min(n_hit_lines, 15) + kw.get(kind, 8) + coverage_bonus + bm25_bonus, 2)
                 meta_text = f"{rel_key} {title} {tags} {aliases}"
                 if any(pat.search(meta_text) for pat in pats):
                     score += 10.0
@@ -1909,7 +2029,31 @@ def cmd_index(args: argparse.Namespace) -> int:
         print("Error: No wiki targets found to index.", file=sys.stderr)
         return 1
     db_path = _resolve_index_db_path(targets[0][2], use_hub_cache=use_hub_cache or getattr(args, "all_projects", False))
-    stats = _sync_index_db(db_path, targets, rebuild=getattr(args, "rebuild", False))
+    rebuild = getattr(args, "rebuild", False)
+    stats = _sync_index_db(db_path, targets, rebuild=rebuild)
+
+    want_semantic = getattr(args, "semantic", False)
+    no_semantic = getattr(args, "no_semantic", False)
+    embed_model = getattr(args, "embed_model", None)
+    scopes = [s for s, _, _ in targets]
+
+    sem_stats: Optional[dict] = None
+    if not no_semantic:
+        sem_mod = _import_sibling("wiki_semantic")
+        should_sync_sem = want_semantic or (
+            sem_mod.is_semantic_available() and sem_mod.has_semantic_chunks(db_path, scopes)
+        )
+        if should_sync_sem:
+            sem_stats = sem_mod.sync_semantic_chunks(
+                db_path, scopes, model_name=embed_model, rebuild=rebuild
+            )
+            stats["semantic"] = sem_stats
+            if want_semantic and not sem_stats.get("enabled"):
+                if getattr(args, "json", False):
+                    print(json.dumps(stats, ensure_ascii=False, indent=2))
+                else:
+                    print(f"Warning: {sem_stats.get('reason')}", file=sys.stderr)
+                return 1
 
     if getattr(args, "json", False):
         print(json.dumps(stats, ensure_ascii=False, indent=2))
@@ -1923,6 +2067,12 @@ def cmd_index(args: argparse.Namespace) -> int:
         f"Pages     : {stats['scanned']} scanned "
         f"(upserted={stats['upserted']}, deleted={stats['deleted']}, total_in_db={stats['total_indexed']})"
     )
+    if sem_stats and sem_stats.get("enabled"):
+        print(
+            f"Semantic  : model={sem_stats['model']} | embedded={sem_stats['embedded_chunks']}, "
+            f"reused={sem_stats['reused_chunks']}, deleted={sem_stats['deleted_chunks']}, "
+            f"total_chunks={sem_stats['total_chunks']} ({sem_stats['elapsed_ms']} ms)"
+        )
     print(f"Elapsed   : {stats['elapsed_ms']} ms")
     return 0
 
@@ -2066,7 +2216,19 @@ def cmd_search(args: argparse.Namespace) -> int:
     include_archive = getattr(args, "include_archive", False)
     strict_and = getattr(args, "strict_and", False)
     fuzzy = getattr(args, "fuzzy", False)
-    max_results = getattr(args, "max_results", 0)
+    max_results = getattr(args, "max_results", 5)
+    search_mode = getattr(args, "mode", "auto")
+    min_sim = getattr(args, "min_sim", 0.45)
+    exclude_hot = getattr(args, "exclude_hot", False)
+    include_hot = getattr(args, "include_hot", False)
+    context_radius = max(0, int(getattr(args, "context", 1)))
+    max_chars = int(getattr(args, "max_chars", 6000) or 0)
+
+    # hot.md is live state already delivered by brief/today; keep its strong boost only
+    # for status-style questions, otherwise let durable entities/topics outrank it.
+    kind_weights = dict(_KIND_WEIGHT)
+    if not (include_hot or _is_status_query(args.query)):
+        kind_weights["hot"] = 8
 
     if not args.query.strip():
         print("Empty search query.", file=sys.stderr)
@@ -2074,8 +2236,11 @@ def cmd_search(args: argparse.Namespace) -> int:
 
     targets, use_hub_cache = _resolve_search_targets(args)
     results: List[Tuple[float, str, str, str, List[Tuple[int, str]]]] = []
+    score_details: Dict[str, dict] = {}
     used_fuzzy = False
+    semantic_model = ""
     engine = "regex"
+    db_path: Optional[Path] = None
 
     if args.regex or args.case_sensitive:
         flags = 0 if args.case_sensitive else re.IGNORECASE
@@ -2095,27 +2260,87 @@ def cmd_search(args: argparse.Namespace) -> int:
                 )
             )
     else:
-        engine = "sqlite-fts5"
+        scopes = [s for s, _, _ in targets]
         db_path = _resolve_index_db_path(
             targets[0][2], use_hub_cache=use_hub_cache or getattr(args, "all_projects", False)
         )
         _sync_index_db(db_path, targets, rebuild=False)
-        results, used_fuzzy = _query_index_db(
-            db_path,
-            [s for s, _, _ in targets],
-            args.query,
-            allowed_types,
-            exclude_log,
-            include_archive,
-            strict_and=strict_and,
-            fuzzy=fuzzy,
+        sem_mod = _import_sibling("wiki_semantic")
+
+        lex_results: List[Tuple[float, str, str, str, List[Tuple[int, str]]]] = []
+        if search_mode != "semantic":
+            lex_results, used_fuzzy = _query_index_db(
+                db_path,
+                scopes,
+                args.query,
+                allowed_types,
+                exclude_log,
+                include_archive,
+                strict_and=strict_and,
+                fuzzy=fuzzy,
+                kind_weights=kind_weights,
+            )
+
+        sem_results: List[dict] = []
+        can_use_sem = (
+            search_mode in ("auto", "hybrid", "semantic")
+            and sem_mod.is_semantic_available()
         )
+        if can_use_sem:
+            if search_mode in ("hybrid", "semantic") and not sem_mod.has_semantic_chunks(db_path, scopes):
+                sem_mod.sync_semantic_chunks(db_path, scopes)
+            if sem_mod.has_semantic_chunks(db_path, scopes):
+                sem_results, semantic_model = sem_mod.query_semantic_db(
+                    db_path,
+                    scopes,
+                    args.query,
+                    allowed_types,
+                    exclude_log,
+                    include_archive,
+                    min_sim=min_sim,
+                )
+
+        mtimes, access_counts = sem_mod.load_page_metadata_map(db_path, scopes)
+        if search_mode == "semantic":
+            engine = "semantic-only"
+            results, score_details = sem_mod.fuse_hybrid_results(
+                [], sem_results, mtimes, access_counts, kind_weights
+            )
+        elif sem_results and search_mode != "fts":
+            engine = "hybrid-fts5+semantic"
+            results, score_details = sem_mod.fuse_hybrid_results(
+                lex_results, sem_results, mtimes, access_counts, kind_weights
+            )
+        else:
+            engine = "sqlite-fts5"
+            # Apply gentle recency & access boost to lexical results as well
+            boosted: List[Tuple[float, str, str, str, List[Tuple[int, str]]]] = []
+            for sc, scope, rel_key, kind, hits in lex_results:
+                pid = f"{scope}::{rel_key}"
+                rec = sem_mod.recency_factor(mtimes.get(pid, 0.0))
+                acc = sem_mod.access_factor(access_counts.get(pid, 0))
+                boosted.append((round(sc * rec * acc, 2), scope, rel_key, kind, hits))
+                score_details[pid] = {
+                    "recency_factor": rec,
+                    "access_factor": acc,
+                }
+            results = boosted
 
     results.sort(key=lambda r: (-r[0], r[1], r[2]))
+    if exclude_hot:
+        results = [r for r in results if r[3] != "hot"]
     total_found = len(results)
     if max_results > 0:
         results = results[:max_results]
     multi_scope = len(targets) > 1
+
+    # Record lightweight access counters for returned pages (powers stale memory audit)
+    if db_path is not None and results:
+        try:
+            sem_mod = _import_sibling("wiki_semantic")
+            sem_mod.record_page_access(db_path, [f"{sc}::{rk}" for _, sc, rk, _, _ in results[:10]])
+        except Exception:
+            pass
 
     session_hits: List[dict] = []
     if getattr(args, "include_sessions", False):
@@ -2125,6 +2350,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         payload: dict = {
             "query": args.query,
             "engine": engine,
+            "semantic_model": semantic_model or None,
             "fuzzy_fallback": used_fuzzy,
             "count": len(results),
             "total_count": total_found,
@@ -2134,6 +2360,7 @@ def cmd_search(args: argparse.Namespace) -> int:
                     "page": rel_key,
                     "kind": kind,
                     "score": score,
+                    "score_detail": score_details.get(f"{scope}::{rel_key}"),
                     "matches": [{"line": ln, "snippet": sn} for ln, sn in hits[: args.max_snippets]],
                     "total_matches": len(hits),
                 }
@@ -2146,20 +2373,392 @@ def cmd_search(args: argparse.Namespace) -> int:
         return 0
 
     mode_note = " [fuzzy fallback]" if used_fuzzy else ""
-    print(f"=== Search Results for '{args.query}' ({len(results)}/{total_found} page(s), engine={engine}){mode_note} ===")
+    sem_note = f", model={semantic_model}" if semantic_model else ""
+    out_lines: List[str] = [
+        f"=== Search Results for '{args.query}' ({len(results)}/{total_found} page(s), engine={engine}{sem_note}){mode_note} ==="
+    ]
+    page_lines_cache: Dict[str, Optional[List[str]]] = {}
+
+    def _get_page_lines(scope_name: str, rel_key_name: str) -> Optional[List[str]]:
+        if db_path is None or context_radius <= 0:
+            return None
+        pid = f"{scope_name}::{rel_key_name}"
+        if pid not in page_lines_cache:
+            page_lines_cache[pid] = _load_index_page_lines(db_path, pid)
+        return page_lines_cache[pid]
+
     for _, scope, rel_key, _, hits in results:
         prefix = f"[{scope}] " if multi_scope else ""
-        print(f"- {prefix}[[{rel_key}]] ({len(hits)} line match(es))")
+        detail = score_details.get(f"{scope}::{rel_key}", {})
+        sim_tag = f" [sim={detail['sem_sim']:.2f}]" if detail.get("sem_sim") is not None else ""
+        out_lines.append(f"- {prefix}[[{rel_key}]]{sim_tag} ({len(hits)} match(es))")
+        content_lines = _get_page_lines(scope, rel_key)
+        printed_lines: Set[int] = set()
         for lineno, snippet in hits[: args.max_snippets]:
-            print(f"    L{lineno}: {snippet}")
+            printed_any = False
+            if content_lines is not None:
+                fm_end = _frontmatter_line_count(content_lines)
+                start = max(fm_end + 1, lineno - context_radius)
+                end = min(len(content_lines), lineno + context_radius)
+                for ln in range(start, end + 1):
+                    if ln in printed_lines:
+                        continue
+                    raw_line = content_lines[ln - 1].strip()
+                    if not raw_line:
+                        continue
+                    text = raw_line if len(raw_line) <= 120 else raw_line[:117] + "..."
+                    out_lines.append(f"    L{ln}: {text}")
+                    printed_lines.add(ln)
+                    printed_any = True
+            if not printed_any and lineno not in printed_lines:
+                out_lines.append(f"    L{lineno}: {snippet}")
+                printed_lines.add(lineno)
         if len(hits) > args.max_snippets:
-            print(f"    ... (+{len(hits) - args.max_snippets} more)")
+            out_lines.append(f"    ... (+{len(hits) - args.max_snippets} more)")
     if session_hits:
-        print(f"\n--- Matching Agent Sessions ({len(session_hits)}, last 30d) ---")
+        out_lines.append(f"\n--- Matching Agent Sessions ({len(session_hits)}, last 30d) ---")
         for s in session_hits:
             cwd_tag = Path(s["cwds"][0]).name if s["cwds"] else "-"
-            print(f"- [{s['agent']:11s}] {s['updated_str']} [{cwd_tag}] {s['title']}")
+            out_lines.append(f"- [{s['agent']:11s}] {s['updated_str']} [{cwd_tag}] {s['title']}")
+    text_out = "\n".join(out_lines)
+    if max_chars > 0 and len(text_out) > max_chars:
+        text_out = text_out[:max_chars].rstrip() + f"\n... [truncated at {max_chars} chars; pass --max-chars 0 for full output]"
+    print(text_out)
     return 0
+
+
+# ── Commands: consolidate & proposals (v3.2 Safe Background Consolidation) ───
+
+def _resolve_consolidation_context(args: argparse.Namespace) -> Tuple[Path, Dict[str, Path], str, str, Path, Optional[Path]]:
+    """Return (proposals_dir, scope_to_wiki_dir, default_scope, project_id, project_root, hub_root)."""
+    hub_paths = resolve_hub_paths()
+    hub_root = hub_paths.project_root if hub_paths else None
+    scope_map: Dict[str, Path] = {}
+    if hub_paths:
+        scope_map["hub"] = hub_paths.wiki_dir
+        for proj in _discover_registered_projects(hub_paths):
+            if proj["wiki_paths"]:
+                scope_map[f"proj:{proj['project_id']}"] = proj["wiki_paths"].wiki_dir
+
+    use_hub = getattr(args, "hub", False)
+    proj_filter = getattr(args, "project", None)
+    if proj_filter and hub_paths:
+        for proj in _discover_registered_projects(hub_paths):
+            if proj["project_id"] == proj_filter and proj["source_path"]:
+                wpaths = proj["wiki_paths"] or resolve_wiki_paths(str(proj["source_path"]), exit_on_error=False)
+                if wpaths:
+                    scope_map[f"proj:{proj_filter}"] = wpaths.wiki_dir
+                cache_base = hub_paths.project_root / ".cache"
+                return cache_base / "proposals", scope_map, f"proj:{proj_filter}", proj_filter, proj["source_path"], hub_root
+
+    if use_hub and hub_paths:
+        return hub_paths.project_root / ".cache" / "proposals", scope_map, "hub", "hub", hub_paths.project_root, hub_root
+
+    local = resolve_wiki_paths(args.root, exit_on_error=False)
+    if local and not local.is_hub:
+        pid = local.project_root.name
+        scope_map["project"] = local.wiki_dir
+        scope_map[f"proj:{pid}"] = local.wiki_dir
+        cache_base = (hub_paths.project_root / ".cache") if hub_paths else (local.project_root / ".wiki_cache")
+        return cache_base / "proposals", scope_map, f"proj:{pid}", pid, local.project_root, hub_root
+
+    if hub_paths:
+        return hub_paths.project_root / ".cache" / "proposals", scope_map, "hub", "hub", hub_paths.project_root, hub_root
+
+    fallback = resolve_wiki_paths(args.root)
+    scope_map["project"] = fallback.wiki_dir
+    return fallback.project_root / ".wiki_cache" / "proposals", scope_map, "project", fallback.project_root.name, fallback.project_root, hub_root
+
+
+def cmd_consolidate(args: argparse.Namespace) -> int:
+    cons = _import_sibling("wiki_consolidate")
+    proposals_dir, scope_map, default_scope, project_id, project_root, hub_root = _resolve_consolidation_context(args)
+    proposals_dir.mkdir(parents=True, exist_ok=True)
+    pending_file = cons.resolve_pending_distill_path(hub_root)
+
+    # Mode 1: Submit a structured ADD/UPDATE/CONFLICT proposal from JSON file or stdin ('-')
+    submit_src = getattr(args, "submit", None)
+    if submit_src:
+        raw_text = sys.stdin.read() if submit_src == "-" else Path(submit_src).read_text(encoding="utf-8")
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            print(f"Error: Invalid proposal JSON: {exc}", file=sys.stderr)
+            return 1
+        raw_items = data.get("items") if isinstance(data, dict) else data
+        if not isinstance(raw_items, list):
+            print("Error: Proposal JSON must contain an 'items' list.", file=sys.stderr)
+            return 1
+        validated = cons.validate_proposal_items(
+            raw_items,
+            scope_map,
+            default_scope=default_scope,
+            max_hot_lines=DEFAULT_MAX_HOT_LINES,
+            max_hot_chars=DEFAULT_MAX_HOT_CHARS,
+        )
+        now_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
+        pid = (data.get("proposal_id") if isinstance(data, dict) else None) or f"{now_tag}_{project_id}"
+        summary = (data.get("summary") if isinstance(data, dict) else "") or f"Submitted consolidation proposal for {project_id}"
+        proposal = {
+            "proposal_id": pid,
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "project_id": project_id,
+            "project_root": str(project_root.resolve()),
+            "mode": "submitted",
+            "status": "pending",
+            "summary": summary,
+            "items": validated,
+        }
+        jpath, mpath = cons.save_proposal(proposals_dir, proposal)
+        if getattr(args, "json", False):
+            print(json.dumps({"proposal": proposal, "json_path": str(jpath), "md_path": str(mpath)}, ensure_ascii=False, indent=2))
+        else:
+            conflicts = sum(1 for i in validated if i["action"] == "CONFLICT")
+            print(f"📥 Saved consolidation proposal `{pid}` ({len(validated)} item(s), conflicts={conflicts})")
+            print(f"   Preview: {mpath}")
+            print(f"   Review : wiki_helper.py proposals show {pid}")
+        return 0
+
+    # Gather live pending signals (Stop-hook queue + cross-agent sessions + git status)
+    days = getattr(args, "days", 14)
+    target_wdir = scope_map.get(default_scope) or scope_map.get("hub")
+    hot_path = (target_wdir / "hot.md") if target_wdir else None
+    hot_content = hot_path.read_text(encoding="utf-8", errors="replace") if (hot_path and hot_path.is_file()) else ""
+    hot_mtime = hot_path.stat().st_mtime if (hot_path and hot_path.is_file()) else 0.0
+
+    sessions = _collect_agent_sessions(days=days)
+    newer_sessions = [
+        s for s in sessions
+        if any(_path_matches_root(c, project_root) for c in s["cwds"])
+        and s["updated_ts"] > hot_mtime + 60
+    ]
+    pending_distill = cons.load_pending_distill(pending_file, project_root=project_root if project_id != "hub" else None)
+    git_status = cons.collect_git_diff_summary(project_root) if project_id != "hub" else []
+
+    signals = {
+        "sessions": newer_sessions[:8],
+        "pending_distill": pending_distill[-10:],
+        "git_status": git_status,
+    }
+
+    # Build compact evergreen target snapshots for LLM/Agent extraction
+    evergreen_targets: List[dict] = []
+    if target_wdir and target_wdir.is_dir():
+        if hot_content:
+            evergreen_targets.append({
+                "page": "hot",
+                "outline": cons.extract_page_outline(hot_content),
+                "excerpt": hot_content[:2500],
+            })
+        for sub in ("topics", "decisions"):
+            sdir = target_wdir / sub
+            if sdir.is_dir():
+                for md in sorted(sdir.glob("*.md"))[:6]:
+                    txt = md.read_text(encoding="utf-8", errors="replace")
+                    evergreen_targets.append({
+                        "page": f"{sub}/{md.stem}",
+                        "outline": cons.extract_page_outline(txt),
+                    })
+
+    packet = {
+        "project_id": project_id,
+        "project_root": str(project_root.resolve()),
+        "target_scope": default_scope,
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "signals": signals,
+        "evergreen_targets": evergreen_targets,
+    }
+
+    # Mode 2: Output compact Consolidation Packet for main Agent / Subagent (zero extra API cost)
+    if getattr(args, "pack", False):
+        if getattr(args, "json", False):
+            print(json.dumps(packet, ensure_ascii=False, indent=2))
+        else:
+            print(f"=== Consolidation Packet: {project_id} ===")
+            print(f"Newer Sessions  : {len(signals['sessions'])}")
+            for s in signals["sessions"][:5]:
+                prev = str(s.get("preview") or "").strip().replace("\n", " ")
+                prev_note = f" — {prev[:110]}" if prev and prev != str(s.get("title") or "").strip() else ""
+                sid = str(s.get("session_id") or "")[:12]
+                print(f"  - [{s['agent']}] {s['updated_str']} {s['title']}{prev_note} (id={sid})")
+            print(f"Pending Distill : {len(signals['pending_distill'])} record(s)")
+            for r in signals["pending_distill"][-3:]:
+                print(f"  - {r.get('time')} files={r.get('changed_files')}")
+            if git_status:
+                print(f"Git Status      : {len(git_status)} changed path(s)")
+            print(f"Target Pages    : {', '.join(t['page'] for t in evergreen_targets)}")
+            print("\nNext: use `--pack --json` for full evidence; submit JSON via `wiki_helper.py consolidate --submit -`")
+        return 0
+
+    # Mode 3: Draft or optional --llm background proposal creation
+    if not (signals["sessions"] or signals["pending_distill"] or signals["git_status"]):
+        if getattr(args, "json", False):
+            print(json.dumps({"created": False, "reason": "No pending signals detected.", "project_id": project_id}, ensure_ascii=False, indent=2))
+        elif not getattr(args, "background", False):
+            print(f"✅ No pending signals to consolidate for `{project_id}`.")
+        return 0
+
+    fp = cons.compute_signal_fingerprint(project_id, signals)
+    existing_prop = cons.find_existing_by_fingerprint(proposals_dir, fp)
+    if existing_prop:
+        if getattr(args, "json", False):
+            print(json.dumps({"created": False, "deduplicated": True, "proposal_id": existing_prop["proposal_id"]}, ensure_ascii=False, indent=2))
+        elif not getattr(args, "background", False):
+            print(f"ℹ️  Matching pending proposal already exists: `{existing_prop['proposal_id']}`")
+        return 0
+
+    mode_used = "draft"
+    raw_items: Optional[List[dict]] = None
+    llm_note = ""
+    if getattr(args, "llm", False):
+        raw_items, llm_note = cons.extract_items_via_llm(packet)
+        if raw_items is not None:
+            mode_used = "llm-background"
+    if raw_items is None:
+        raw_items = cons.build_draft_items_from_signals(project_id, default_scope, signals, hot_content)
+
+    validated = cons.validate_proposal_items(
+        raw_items,
+        scope_map,
+        default_scope=default_scope,
+        max_hot_lines=DEFAULT_MAX_HOT_LINES,
+        max_hot_chars=DEFAULT_MAX_HOT_CHARS,
+    )
+    now_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
+    pid = f"{now_tag}_{project_id}"
+    proposal = {
+        "proposal_id": pid,
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "project_id": project_id,
+        "project_root": str(project_root.resolve()),
+        "fingerprint": fp,
+        "mode": mode_used,
+        "status": "pending",
+        "summary": f"Auto-captured {len(signals['sessions'])} session(s) & {len(signals['pending_distill'])} hook event(s) for {project_id}",
+        "llm_note": llm_note,
+        "items": validated,
+    }
+    jpath, mpath = cons.save_proposal(proposals_dir, proposal)
+    if getattr(args, "json", False):
+        print(json.dumps({"created": True, "proposal": proposal, "json_path": str(jpath), "md_path": str(mpath)}, ensure_ascii=False, indent=2))
+    elif not getattr(args, "background", False):
+        print(f"📝 Created consolidation proposal `{pid}` (mode={mode_used}, items={len(validated)})")
+        if llm_note:
+            print(f"   Note   : {llm_note} (fell back to deterministic draft)")
+        print(f"   Preview: {mpath}")
+        print(f"   Apply  : wiki_helper.py proposals apply {pid} --dry-run")
+    return 0
+
+
+def cmd_proposals(args: argparse.Namespace) -> int:
+    cons = _import_sibling("wiki_consolidate")
+    proposals_dir, _, _, _, _, hub_root = _resolve_consolidation_context(args)
+    action = args.proposal_action
+
+    if action == "list":
+        items = cons.list_proposals(proposals_dir, status_filter=getattr(args, "status", "pending"))
+        if getattr(args, "json", False):
+            print(json.dumps({"proposals_dir": str(proposals_dir), "count": len(items), "proposals": items}, ensure_ascii=False, indent=2))
+            return 0
+        print(f"=== Consolidation Proposals ({len(items)}, status={getattr(args, 'status', 'pending')}) ===")
+        if not items:
+            print("  None.")
+            return 0
+        for p in items:
+            counts: Dict[str, int] = {}
+            for it in p.get("items", []):
+                counts[it["action"]] = counts.get(it["action"], 0) + 1
+            stat_str = ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "empty"
+            print(f"- `{p['proposal_id']}` [{p['status']}] ({p.get('project_id', '-')}, {p['created_at']}): {stat_str}")
+            if p.get("summary"):
+                print(f"    {p['summary']}")
+        return 0
+
+    pid = getattr(args, "proposal_id", None)
+    if not pid:
+        print(f"Error: proposal_id is required for `proposals {action}`.", file=sys.stderr)
+        return 1
+
+    if action == "show":
+        prop = cons.load_proposal(proposals_dir, pid)
+        if prop is None:
+            print(f"Error: Proposal '{pid}' not found in {proposals_dir}", file=sys.stderr)
+            return 1
+        if getattr(args, "json", False):
+            print(json.dumps(prop, ensure_ascii=False, indent=2))
+        else:
+            print(cons.render_proposal_markdown(prop))
+        return 0
+
+    if action == "reject":
+        res = cons.reject_proposal(
+            proposals_dir,
+            pid,
+            item_ids=getattr(args, "item", None) or None,
+            reason=getattr(args, "reason", ""),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if not res.get("ok"):
+                print(f"Error: {res.get('error')}", file=sys.stderr)
+                return 1
+            print(f"🗑️  Rejected {res['rejected_count']} item(s) in `{pid}` (status={res['proposal_status']})")
+        return 0 if res.get("ok") else 1
+
+    if action == "apply":
+        res = cons.apply_proposal(
+            proposals_dir,
+            pid,
+            item_ids=getattr(args, "item", None) or None,
+            dry_run=getattr(args, "dry_run", False),
+            force_conflict=getattr(args, "force_conflict", False),
+        )
+        if not res.get("ok"):
+            if getattr(args, "json", False):
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"Error: {res.get('error')}", file=sys.stderr)
+            return 1
+
+        # Post-apply hygiene: append log distill + clear pending_distill markers
+        if not getattr(args, "dry_run", False) and res["applied"]:
+            proj_root_str = res.get("project_root", "")
+            if proj_root_str:
+                pending_file = cons.resolve_pending_distill_path(hub_root)
+                cons.clear_pending_distill(pending_file, Path(proj_root_str))
+            try:
+                log_root = proj_root_str if (proj_root_str and res.get("project_id") != "hub") else None
+                log_args = argparse.Namespace(
+                    root=log_root,
+                    hub=(res.get("project_id") == "hub"),
+                    op="distill",
+                    title=f"Apply consolidation proposal {pid}",
+                    files=[Path(f).name for f in res["modified_files"]],
+                    source=f"proposal:{pid}",
+                    summary=f"Applied {len(res['applied'])} item(s) safely via proposal queue.",
+                    time=None,
+                    quiet=getattr(args, "json", False),
+                )
+                cmd_log(log_args)
+            except Exception:
+                pass
+
+        if getattr(args, "json", False):
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            prefix = "[DRY-RUN] " if res["dry_run"] else ""
+            print(f"✅ {prefix}Applied {len(res['applied'])} item(s) from `{pid}` (status={res['proposal_status']})")
+            for a in res["applied"]:
+                print(f"  - [{a['action']}] {a['item_id']} → {a['target_page']}.md")
+            if res["blocked_conflicts"]:
+                print(f"🔴 Blocked {len(res['blocked_conflicts'])} CONFLICT item(s) (pass --force-conflict after manual verification):")
+                for c in res["blocked_conflicts"]:
+                    print(f"  - {c['item_id']} ({c['target_page']}.md): {'; '.join(c['warnings'])}")
+        return 0
+
+    print(f"Error: Unknown proposals action '{action}'", file=sys.stderr)
+    return 1
 
 
 # ── Command: archive ──────────────────────────────────────────────────────────
@@ -2309,7 +2908,8 @@ def cmd_log(args: argparse.Namespace) -> int:
     header_text = "\n".join(header_lines).rstrip()
     body_text = "\n\n".join(entries)
     log_path.write_text(f"{header_text}\n\n{body_text}\n", encoding="utf-8")
-    print(f"📝 Logged → {log_path} ({first_line})")
+    if not getattr(args, "quiet", False):
+        print(f"📝 Logged → {log_path} ({first_line})")
     return 0
 
 
@@ -2637,7 +3237,8 @@ def cmd_brief(args: argparse.Namespace) -> int:
             f"inbox_new={hmeta['raw_new']})"
         )
         if hub_bundle["hot"]:
-            sections.append("\n--- [Hub] hot.md ---\n" + hub_bundle["hot"])
+            hub_hot = _compact_markdown_for_brief(hub_bundle["hot"]) if compact else hub_bundle["hot"]
+            sections.append("\n--- [Hub] hot.md ---\n" + hub_hot)
         if not compact and hub_bundle["index"]:
             sections.append("\n--- [Hub] index.md (navigation) ---\n" + hub_bundle["index"])
         sections.append("\n" + "=" * 60 + "\n")
@@ -2657,7 +3258,8 @@ def cmd_brief(args: argparse.Namespace) -> int:
     if not compact and bundle["purpose"]:
         sections.append("\n--- purpose.md ---\n" + bundle["purpose"])
     if bundle["hot"]:
-        sections.append("\n--- hot.md ---\n" + bundle["hot"])
+        hot_text = _compact_markdown_for_brief(bundle["hot"]) if compact else bundle["hot"]
+        sections.append("\n--- hot.md ---\n" + hot_text)
     if not compact and bundle["index"]:
         sections.append("\n--- index.md (navigation) ---\n" + bundle["index"])
     if compact:
@@ -2876,7 +3478,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wiki_helper.py",
-        description="LLM Project Wiki v3.0 CLI — dual-layer memory (Project Wiki + Global Hub): brief, today, lint, log, mark-ingested, index, search, archive, check-raw, and init.",
+        description="LLM Project Wiki v3.2 CLI — dual-layer memory (Project Wiki + Global Hub): brief, today, lint, log, mark-ingested, index, search (hybrid FTS5 + offline semantic), consolidate, proposals, catchup, archive, check-raw, and init.",
     )
     parser.add_argument(
         "--root",
@@ -2908,6 +3510,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_lint.add_argument("--fail-on-new-raw", action="store_true", help="Treat un-ingested raw/inbox files as warnings (instead of info)")
     p_lint.add_argument("--max-hot-lines", type=int, default=DEFAULT_MAX_HOT_LINES, help=f"Warn when hot.md exceeds N lines (0 = disable, default: {DEFAULT_MAX_HOT_LINES})")
     p_lint.add_argument("--max-hot-chars", type=int, default=DEFAULT_MAX_HOT_CHARS, help=f"Warn when hot.md exceeds N chars (0 = disable, default: {DEFAULT_MAX_HOT_CHARS})")
+    p_lint.add_argument("--stale-days", type=int, default=90, help="Flag cold/stale topic pages untouched for N days with 0 links & 0 search hits (0 = disable, default: 90)")
+    p_lint.add_argument("--fail-on-stale", action="store_true", help="Treat cold/stale memory candidates as warnings (instead of info)")
     p_lint.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_raw = sub.add_parser("check-raw", help="Compare raw/inbox files against ingested manifest & sources/*.md")
@@ -2954,17 +3558,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--type", default=None, help="Filter by page kind (comma-separated: hot,topic,decision,entity,source,project,log)")
     p_search.add_argument("--exclude-log", action="store_true", help="Exclude log.md and archive/ from search results")
     p_search.add_argument("--include-archive", action="store_true", help="Also search archive/")
-    p_search.add_argument("--max-results", type=int, default=0, help="Cap returned pages (0 = unlimited, recommended 8 for tight context)")
-    p_search.add_argument("--max-snippets", type=int, default=5, help="Max matching lines shown per page (default: 5)")
+    p_search.add_argument("--mode", choices=["auto", "hybrid", "fts", "semantic"], default="auto", help="Retrieval engine: auto (hybrid if vectors exist else fts), hybrid, fts, or semantic")
+    p_search.add_argument("--min-sim", type=float, default=0.45, help="Minimum cosine similarity threshold for semantic hits (default: 0.45)")
+    p_search.add_argument("--max-results", type=int, default=5, help="Cap returned pages (default: 5; 0 = unlimited)")
+    p_search.add_argument("--max-snippets", type=int, default=2, help="Max matching lines shown per page (default: 2)")
+    p_search.add_argument("--context", type=int, default=1, help="Context lines printed around each hit line (default: 1; 0 = hit line only)")
+    p_search.add_argument("--max-chars", type=int, default=6000, help="Character budget for text output (default: 6000; 0 = unlimited)")
+    p_search.add_argument("--exclude-hot", action="store_true", help="Drop hot.md pages from results")
+    p_search.add_argument("--include-hot", action="store_true", help="Keep full hot.md priority even for non-status queries")
     p_search.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
-    p_dbidx = sub.add_parser("index", help="Build or incrementally sync the derived SQLite FTS5 trigram search index")
+    p_dbidx = sub.add_parser("index", help="Build or incrementally sync the derived SQLite FTS5 + optional offline semantic index")
     p_dbidx.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Index Global Hub")
     p_dbidx.add_argument("--with-hub", action="store_true", help="Index current project + Global Hub")
     p_dbidx.add_argument("--all-projects", action="store_true", help="Index Global Hub + all registered local project wikis")
     p_dbidx.add_argument("--project", default=None, help="Index Global Hub + one specific registered project ID")
+    p_dbidx.add_argument("--semantic", action="store_true", help="Build/sync local offline dense embeddings (requires fastembed)")
+    p_dbidx.add_argument("--no-semantic", action="store_true", help="Skip semantic chunk sync even if embeddings exist")
+    p_dbidx.add_argument("--embed-model", default=None, help="Override local embedding model (default: BAAI/bge-small-zh-v1.5)")
     p_dbidx.add_argument("--rebuild", action="store_true", help="Drop and rebuild the derived SQLite index from scratch")
     p_dbidx.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_cons = sub.add_parser("consolidate", help="Collect un-distilled signals and create safe ADD/UPDATE/CONFLICT consolidation proposals")
+    p_cons.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Target Global Hub")
+    p_cons.add_argument("--project", default=None, help="Target one registered project ID")
+    p_cons.add_argument("--days", type=int, default=14, help="Session lookback window in days (default: 14)")
+    p_cons.add_argument("--pack", action="store_true", help="Print compact consolidation packet for Agent/Subagent extraction (no proposal written)")
+    p_cons.add_argument("--draft", action="store_true", help="Create deterministic zero-API draft proposal in .cache/proposals/")
+    p_cons.add_argument("--llm", action="store_true", help="Use configured local/HTTP OpenAI-compatible LLM for extraction (falls back to draft)")
+    p_cons.add_argument("--submit", default=None, help="Submit structured proposal JSON from file path or '-' (stdin) with conflict & budget validation")
+    p_cons.add_argument("--background", action="store_true", help="Quiet background mode (for Stop hook)")
+    p_cons.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_prop = sub.add_parser("proposals", help="List, inspect, safely apply, or reject consolidation proposals")
+    p_prop.add_argument("proposal_action", choices=["list", "show", "apply", "reject"], help="Proposal queue action")
+    p_prop.add_argument("proposal_id", nargs="?", default=None, help="Proposal ID (required for show/apply/reject)")
+    p_prop.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Target Global Hub proposal queue")
+    p_prop.add_argument("--project", default=None, help="Filter/resolve proposal context for a project ID")
+    p_prop.add_argument("--status", choices=["pending", "applied", "rejected", "all"], default="pending", help="Status filter for list (default: pending)")
+    p_prop.add_argument("--item", action="append", default=[], help="Operate only on specific item_id(s) (repeatable)")
+    p_prop.add_argument("--dry-run", action="store_true", help="Preview apply without mutating target Markdown files")
+    p_prop.add_argument("--force-conflict", action="store_true", help="Allow applying CONFLICT items after manual verification")
+    p_prop.add_argument("--reason", default="", help="Optional rejection reason")
+    p_prop.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_catch = sub.add_parser("catchup", help="Detect Antigravity/Codex/Claude sessions newer than project wiki/hot.md")
     p_catch.add_argument("--hub", action="store_true", default=argparse.SUPPRESS, help="Scan all projects registered in Global Hub")
@@ -3006,6 +3642,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "index": cmd_index,
         "catchup": cmd_catchup,
         "search": cmd_search,
+        "consolidate": cmd_consolidate,
+        "proposals": cmd_proposals,
         "archive": cmd_archive,
         "init": cmd_init,
     }
